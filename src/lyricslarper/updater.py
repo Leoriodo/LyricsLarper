@@ -1,0 +1,326 @@
+"""GitHub Releases update checker and safe 1-click in-app updater for LyricsLarper."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import httpx
+
+from . import APP_USER_AGENT, APP_VERSION, GITHUB_REPO, GITHUB_URL
+from .shortcuts import get_project_root
+
+logger = logging.getLogger(__name__)
+
+_VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)*)", re.IGNORECASE)
+
+# Only these top-level files/trees are updated from a release archive;
+# .venv, .git, user data (%LOCALAPPDATA%), and local configs are NEVER touched.
+_UPDATABLE_FILES = (
+    "lyricslarper.pyw",
+    "install_shortcut.py",
+    "Setup.bat",
+    "requirements.txt",
+    "README.md",
+    "LICENSE",
+)
+_UPDATABLE_DIRS = ("src/lyricslarper",)
+
+
+@dataclass(slots=True)
+class UpdateInfo:
+    """Result of checking GitHub Releases for a newer LyricsLarper version."""
+
+    current_version: str
+    latest_version: str
+    has_update: bool
+    release_url: str
+    download_url: str = ""
+    release_notes: str = ""
+    published_at: str = ""
+    error: str = ""
+
+
+def parse_version(raw: str) -> tuple[int, ...]:
+    """Parse a semantic-like version string (e.g. 'v1.2.3' or '1.2.0-rc1') into an int tuple."""
+    match = _VERSION_RE.search((raw or "").strip())
+    if not match:
+        return (0,)
+    parts = [int(p) for p in match.group(1).split(".") if p.isdigit()]
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """Return True if ``latest`` represents a strictly newer version than ``current``."""
+    v_latest = parse_version(latest)
+    v_current = parse_version(current)
+    max_len = max(len(v_latest), len(v_current))
+    p_latest = v_latest + (0,) * (max_len - len(v_latest))
+    p_current = v_current + (0,) * (max_len - len(v_current))
+    return p_latest > p_current
+
+
+def _normalize_tag(tag: str) -> str:
+    cleaned = (tag or "").strip()
+    return cleaned[1:] if cleaned.lower().startswith("v") else cleaned
+
+
+def parse_github_release_payload(
+    payload: dict[str, Any],
+    current_version: str = APP_VERSION,
+    repo: str = GITHUB_REPO,
+) -> UpdateInfo:
+    """Parse a GitHub ``/releases/latest`` JSON payload into :class:`UpdateInfo`."""
+    tag_name = str(payload.get("tag_name") or "").strip()
+    latest_ver = _normalize_tag(tag_name) or current_version
+    release_url = str(payload.get("html_url") or f"https://github.com/{repo}/releases").strip()
+    notes = str(payload.get("body") or "").strip()
+    published_at = str(payload.get("published_at") or "").strip()
+
+    # Prefer an explicitly attached .zip release asset; otherwise fall back to GitHub's zipball
+    download_url = ""
+    assets = payload.get("assets")
+    if isinstance(assets, list):
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").lower()
+            url = str(asset.get("browser_download_url") or "").strip()
+            if name.endswith(".zip") and url:
+                download_url = url
+                break
+    if not download_url:
+        download_url = str(payload.get("zipball_url") or "").strip()
+
+    return UpdateInfo(
+        current_version=current_version,
+        latest_version=latest_ver,
+        has_update=is_newer_version(latest_ver, current_version),
+        release_url=release_url,
+        download_url=download_url,
+        release_notes=notes,
+        published_at=published_at,
+    )
+
+
+def check_for_updates(
+    current_version: str = APP_VERSION,
+    repo: str = GITHUB_REPO,
+    timeout_sec: float = 10.0,
+) -> UpdateInfo:
+    """Check GitHub Releases for a newer version of LyricsLarper."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    fallback_url = f"https://github.com/{repo}/releases"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": APP_USER_AGENT,
+    }
+    try:
+        with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=headers) as client:
+            resp = client.get(api_url)
+            if resp.status_code == 404:
+                return UpdateInfo(
+                    current_version=current_version,
+                    latest_version=current_version,
+                    has_update=False,
+                    release_url=fallback_url,
+                )
+            if resp.status_code == 403:
+                return UpdateInfo(
+                    current_version=current_version,
+                    latest_version=current_version,
+                    has_update=False,
+                    release_url=fallback_url,
+                    error="GitHub API rate limit reached — try again in a few minutes.",
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("Unexpected GitHub response format")
+            return parse_github_release_payload(data, current_version=current_version, repo=repo)
+    except httpx.HTTPError as exc:
+        logger.warning("Update check network error: %s", exc)
+        return UpdateInfo(
+            current_version=current_version,
+            latest_version=current_version,
+            has_update=False,
+            release_url=fallback_url,
+            error="Could not reach GitHub (check internet connection).",
+        )
+    except Exception as exc:
+        logger.warning("Update check failed: %s", exc)
+        return UpdateInfo(
+            current_version=current_version,
+            latest_version=current_version,
+            has_update=False,
+            release_url=fallback_url,
+            error=f"Update check failed: {exc}",
+        )
+
+
+def _find_archive_root(extract_dir: Path) -> Optional[Path]:
+    """Locate the directory containing ``lyricslarper.pyw`` inside an extracted release ZIP."""
+    if (extract_dir / "lyricslarper.pyw").is_file() and (extract_dir / "src" / "lyricslarper").is_dir():
+        return extract_dir
+    for child in extract_dir.iterdir():
+        if child.is_dir() and (child / "lyricslarper.pyw").is_file() and (child / "src" / "lyricslarper").is_dir():
+            return child
+    return None
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Extract a ZIP archive safely, blocking path traversal outside ``dest_dir``."""
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (dest_resolved / member.filename).resolve()
+            if dest_resolved != member_path and dest_resolved not in member_path.parents:
+                raise ValueError(f"Unsafe path in update archive: {member.filename}")
+        zf.extractall(dest_resolved)
+
+
+def apply_update_from_zip(zip_path: Path, project_root: Path) -> bool:
+    """Safely apply a downloaded LyricsLarper release ZIP into ``project_root``.
+
+    Returns ``True`` if ``requirements.txt`` changed and needs ``pip install``.
+    """
+    old_req_path = project_root / "requirements.txt"
+    old_req_bytes = old_req_path.read_bytes() if old_req_path.is_file() else b""
+
+    with tempfile.TemporaryDirectory(prefix="lyricslarper_upd_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        _safe_extract_zip(zip_path, tmp_path)
+        src_root = _find_archive_root(tmp_path)
+        if src_root is None:
+            raise ValueError("Downloaded archive is missing lyricslarper.pyw or src/lyricslarper/")
+
+        # Copy updated package tree(s) cleanly
+        for rel_dir in _UPDATABLE_DIRS:
+            incoming_dir = src_root / rel_dir
+            if not incoming_dir.is_dir():
+                continue
+            target_dir = project_root / rel_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for item in incoming_dir.rglob("*"):
+                if "__pycache__" in item.parts or item.suffix in (".pyc", ".pyo"):
+                    continue
+                rel_item = item.relative_to(incoming_dir)
+                dest_item = target_dir / rel_item
+                if item.is_dir():
+                    dest_item.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest_item.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dest_item)
+
+        # Copy top-level scripts/docs
+        for filename in _UPDATABLE_FILES:
+            incoming_file = src_root / filename
+            if incoming_file.is_file():
+                shutil.copy2(incoming_file, project_root / filename)
+
+    new_req_bytes = old_req_path.read_bytes() if old_req_path.is_file() else b""
+    return new_req_bytes != old_req_bytes
+
+
+def download_and_apply_update(
+    info: UpdateInfo,
+    project_root: Optional[Path] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> tuple[bool, str]:
+    """Download a GitHub release ZIP, update local files, and install any new requirements.
+
+    Returns ``(ok, message)``. When running as a frozen ``.exe``, returns
+    ``(False, "frozen")`` so the caller can open the GitHub Release page instead.
+    """
+    if getattr(sys, "frozen", False):
+        return False, "frozen"
+
+    if not info.download_url:
+        return False, "Release has no downloadable ZIP archive."
+
+    root = project_root if project_root is not None else get_project_root()
+
+    def _emit(frac: float, msg: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(max(0.0, min(1.0, frac)), msg)
+            except Exception:
+                pass
+
+    fd, tmp_zip_str = tempfile.mkstemp(prefix="lyricslarper_release_", suffix=".zip")
+    os.close(fd)
+    tmp_zip = Path(tmp_zip_str)
+
+    try:
+        _emit(0.05, f"Downloading v{info.latest_version}...")
+        headers = {"User-Agent": APP_USER_AGENT}
+        with httpx.Client(timeout=60.0, follow_redirects=True, headers=headers) as client:
+            with client.stream("GET", info.download_url) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with open(tmp_zip, "wb") as out_f:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            frac = 0.05 + 0.65 * min(1.0, downloaded / total)
+                            _emit(frac, f"Downloading v{info.latest_version}... {int(downloaded / 1024)} KB")
+
+        _emit(0.75, "Applying update files...")
+        reqs_changed = apply_update_from_zip(tmp_zip, root)
+
+        if reqs_changed:
+            _emit(0.85, "Installing updated dependencies...")
+            venv_py = root / ".venv" / "Scripts" / "python.exe"
+            py_exe = str(venv_py) if venv_py.exists() else sys.executable
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [py_exe, "-m", "pip", "install", "-r", str(root / "requirements.txt"), "--disable-pip-version-check"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                creationflags=creation_flags,
+            )
+            if res.returncode != 0:
+                logger.warning("pip install during update failed: %s", res.stderr[-400:])
+                return False, "Files updated, but pip install failed — run Setup.bat to finish."
+
+        _emit(1.0, f"Updated to v{info.latest_version}!")
+        return True, f"Updated to v{info.latest_version}! Restarting..."
+    except httpx.HTTPError as exc:
+        logger.warning("Update download failed: %s", exc)
+        return False, "Download failed — check internet connection."
+    except Exception as exc:
+        logger.exception("Update installation failed")
+        return False, f"Update failed: {exc}"
+    finally:
+        try:
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+        except OSError:
+            pass
+
+
+__all__ = [
+    "GITHUB_REPO",
+    "GITHUB_URL",
+    "UpdateInfo",
+    "apply_update_from_zip",
+    "check_for_updates",
+    "download_and_apply_update",
+    "is_newer_version",
+    "parse_github_release_payload",
+    "parse_version",
+]

@@ -1,0 +1,455 @@
+/* LyricsLarper — Modern Soft Glassmorphic Theme (Apple Music × Fluent Glass) */
+
+QWidget {
+    color: #F4F6FA;
+    font-family: "Segoe UI Variable Display", "Segoe UI", "Inter", sans-serif;
+    font-size: 13px;
+}
+
+#TitleBar {
+    background: transparent;
+}
+
+#AppTitle {
+    color: rgba(255, 255, 255, 0.90);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+#TitleSep {
+    background-color: rgba(255, 255, 255, 0.14);
+    min-width: 1px;
+    max-width: 1px;
+    min-height: 14px;
+    max-height: 14px;
+    margin: 0px 3px;
+}
+
+/* Compact Source Selector Pill in Top Bar */
+QPushButton#SourcePillBtn {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: rgba(226, 232, 240, 0.88);
+    border: none;
+    border-radius: 12px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 18px;
+}
+
+QPushButton#SourcePillBtn:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    color: #FFFFFF;
+}
+
+QPushButton#SourcePillBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+/* Soft Now-Playing Header Card */
+#NowPlayingCard {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: none;
+    border-radius: 16px;
+}
+
+#CoverArtLabel {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: none;
+    border-radius: 14px;
+}
+
+#TrackTitle {
+    color: #FFFFFF;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+#TrackArtist {
+    color: rgba(226, 232, 240, 0.80);
+    font-size: 13px;
+    font-weight: 500;
+}
+
+#TrackAlbum {
+    color: rgba(148, 163, 184, 0.78);
+    font-size: 11px;
+}
+
+/* Hero Full-Pill Identify CTA */
+QPushButton#IdentifyBtn {
+    background-color: rgba(56, 189, 248, 0.28);
+    color: #FFFFFF;
+    border: none;
+    border-radius: 17px;
+    padding: 0px 14px;
+    min-height: 34px;
+    max-height: 34px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QPushButton#IdentifyBtn:hover {
+    background-color: rgba(56, 189, 248, 0.44);
+}
+
+QPushButton#CancelBtn {
+    background-color: rgba(239, 68, 68, 0.30);
+    color: #FEE2E2;
+    border: none;
+    border-radius: 17px;
+    padding: 0px 14px;
+    min-height: 34px;
+    max-height: 34px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QPushButton#CancelBtn:hover {
+    background-color: rgba(239, 68, 68, 0.52);
+    color: #FFFFFF;
+}
+
+/* Floating Bottom Playback / Sync Island */
+#PlaybackDock {
+    background-color: rgba(255, 255, 255, 0.065);
+    border: none;
+    border-radius: 21px;
+}
+
+#TimerLabel {
+    color: rgba(241, 245, 249, 0.90);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+#StatusLabel {
+    color: rgba(203, 213, 225, 0.68);
+    font-size: 11px;
+    font-weight: 500;
+}
+
+#NudgeCapsule {
+    background-color: rgba(15, 23, 42, 0.35);
+    border: none;
+    border-radius: 14px;
+}
+
+QPushButton#NudgeBtn {
+    background: transparent;
+    color: rgba(226, 232, 240, 0.85);
+    border: none;
+    border-radius: 12px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#NudgeBtn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #FFFFFF;
+}
+
+QPushButton#NudgeBtn:disabled {
+    color: rgba(148, 163, 184, 0.35);
+    background: transparent;
+}
+
+QPushButton#OffsetBadgeBtn {
+    background: transparent;
+    color: rgba(186, 230, 253, 0.92);
+    border: none;
+    border-radius: 12px;
+    padding: 4px 6px;
+    font-size: 11px;
+    font-weight: 700;
+    min-width: 40px;
+}
+
+QPushButton#OffsetBadgeBtn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+}
+
+QPushButton#OffsetBadgeBtn:disabled {
+    color: rgba(148, 163, 184, 0.35);
+}
+
+/* Soft Pill Secondary Action Buttons (used in History / Theme / Settings panels) */
+QPushButton#ActionBtn {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: rgba(241, 245, 249, 0.92);
+    border: none;
+    border-radius: 13px;
+    padding: 6px 13px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#ActionBtn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
+}
+
+QPushButton#ActionBtn:disabled {
+    color: rgba(148, 163, 184, 0.40);
+    background-color: rgba(255, 255, 255, 0.04);
+}
+
+/* Dark Frosted Context / Overflow Menus */
+QMenu {
+    background-color: #111827;
+    color: #F1F5F9;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 6px;
+}
+
+QMenu::item {
+    background: transparent;
+    padding: 7px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QMenu::item:selected {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+}
+
+QMenu::item:disabled {
+    color: rgba(148, 163, 184, 0.45);
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: rgba(255, 255, 255, 0.09);
+    margin: 5px 8px;
+}
+
+/* Lyrics Scroll Area */
+QScrollArea#LyricsScrollArea {
+    background: transparent;
+    border: none;
+}
+
+QScrollArea#LyricsScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 5px;
+    margin: 6px 2px 6px 0px;
+}
+
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 2px;
+    min-height: 30px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: rgba(255, 255, 255, 0.34);
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: none;
+    height: 0px;
+}
+
+QPlainTextEdit#PlainLyricsView {
+    background: transparent;
+    border: none;
+    color: rgba(241, 245, 249, 0.88);
+    font-size: 14px;
+    line-height: 1.55;
+    selection-background-color: rgba(56, 189, 248, 0.35);
+}
+
+/* Compact 2-Line Gaming Overlay Mode */
+#OverlayCurrentLine {
+    color: #FFFFFF;
+    font-size: 18px;
+    font-weight: 700;
+}
+
+#OverlayNextLine {
+    color: rgba(226, 232, 240, 0.58);
+    font-size: 13px;
+    font-weight: 500;
+}
+
+#OverlayTrackMeta {
+    color: rgba(186, 230, 253, 0.84);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* History, Theme & Settings Sub-Panels */
+#PanelHeading {
+    color: #FFFFFF;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+#SettingSectionLabel {
+    color: rgba(226, 232, 240, 0.86);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#SettingValueLabel {
+    color: rgba(248, 250, 252, 0.92);
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QLineEdit#HistorySearchInput {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 7px 12px;
+    font-size: 12px;
+}
+
+QComboBox#SettingsCombo {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QComboBox#SettingsCombo:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+QComboBox#SettingsCombo::drop-down {
+    border: none;
+    width: 22px;
+}
+
+QComboBox#SettingsCombo QAbstractItemView {
+    background-color: #111827;
+    color: #F1F5F9;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 4px;
+    selection-background-color: rgba(56, 189, 248, 0.28);
+    selection-color: #FFFFFF;
+}
+
+#SettingHintLabel {
+    color: rgba(148, 163, 184, 0.85);
+    font-size: 11px;
+}
+
+QProgressBar#ModelDownloadBar {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: none;
+    border-radius: 5px;
+    min-height: 10px;
+    max-height: 10px;
+    text-align: center;
+    color: transparent;
+}
+
+QProgressBar#ModelDownloadBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38BDF8, stop:1 #818CF8);
+    border-radius: 5px;
+}
+
+#DownloadStatusLabel {
+    color: rgba(186, 230, 253, 0.90);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QFrame#HistoryCard {
+    background-color: rgba(255, 255, 255, 0.055);
+    border: none;
+    border-radius: 14px;
+}
+
+QFrame#HistoryCard:hover {
+    background-color: rgba(255, 255, 255, 0.095);
+}
+
+#HistoryItemTitle {
+    color: #FFFFFF;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+#HistoryItemTime {
+    color: rgba(148, 163, 184, 0.85);
+    font-size: 11px;
+}
+
+#HistoryItemMeta {
+    color: rgba(203, 213, 225, 0.78);
+    font-size: 12px;
+}
+
+#HistorySourceBadge {
+    color: rgba(203, 213, 225, 0.80);
+    background-color: rgba(15, 23, 42, 0.45);
+    border: none;
+    border-radius: 8px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+}
+
+QPushButton#HistoryMiniBtn {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(241, 245, 249, 0.92);
+    border: none;
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#HistoryMiniBtn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    color: #FFFFFF;
+}
+
+QPushButton#HistoryDeleteBtn {
+    background-color: transparent;
+    color: rgba(148, 163, 184, 0.70);
+    border: none;
+    border-radius: 10px;
+    padding: 3px 6px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QPushButton#HistoryDeleteBtn:hover {
+    background-color: rgba(239, 68, 68, 0.55);
+    color: #FFFFFF;
+}
+
+QCheckBox#ThemeCheckBox {
+    color: rgba(241, 245, 249, 0.90);
+    font-size: 12px;
+    spacing: 8px;
+}
+
+QSlider::groove:horizontal {
+    height: 6px;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 3px;
+}

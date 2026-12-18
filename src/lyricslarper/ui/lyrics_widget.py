@@ -1,0 +1,447 @@
+"""Smooth auto-scrolling synced lyrics view and plain-lyrics fallback widget."""
+
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPropertyAnimation,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QCursor, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..models import LyricLine, LyricsResult, find_active_line_index
+from ..theme import hex_to_rgb
+
+
+class LyricLineLabel(QLabel):
+    """A single clickable lyric line with active/past/upcoming visual states."""
+
+    line_clicked = Signal(float)
+
+    def __init__(
+        self,
+        line: LyricLine,
+        parent: Optional[QWidget] = None,
+        accent_hex: str = "#38BDF8",
+        active_font_size: int = 19,
+    ) -> None:
+        display_text = line.text if line.text.strip() else "♪  •  •  •  ♪"
+        super().__init__(display_text, parent)
+        self.time_sec = line.time_sec
+        self._state = "upcoming"
+        self._hovered = False
+        self._accent_hex = accent_hex
+        self._active_font_size = active_font_size
+
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setToolTip(f"Click to sync lyrics to {int(line.time_sec // 60)}:{int(line.time_sec % 60):02d}")
+        self._apply_style()
+
+    def set_theme_style(self, accent_hex: str, active_font_size: int) -> None:
+        self._accent_hex = accent_hex
+        self._active_font_size = max(15, min(26, int(active_font_size)))
+        self._apply_style()
+
+    def set_visual_state(self, state: str) -> None:
+        if state == self._state:
+            return
+        self._state = state
+        self._apply_style()
+
+    def _apply_style(self) -> None:
+        r, g, b = hex_to_rgb(self._accent_hex)
+        hover_bg = "rgba(255, 255, 255, 0.08)" if self._hovered else "transparent"
+        active_px = self._active_font_size
+        next_px = max(12, active_px - 4)
+        other_px = max(11, active_px - 5)
+
+        if self._state == "active":
+            self.setStyleSheet(
+                f"""
+                QLabel {{
+                    color: #FFFFFF;
+                    font-size: {active_px}px;
+                    font-weight: 700;
+                    background-color: rgba({r}, {g}, {b}, 0.14);
+                    border: none;
+                    border-radius: 14px;
+                    padding: 10px 18px;
+                }}
+                """
+            )
+        elif self._state == "next":
+            self.setStyleSheet(
+                f"""
+                QLabel {{
+                    color: rgba(241, 245, 249, 0.70);
+                    font-size: {next_px}px;
+                    font-weight: 500;
+                    background-color: {hover_bg};
+                    border-radius: 12px;
+                    padding: 7px 16px;
+                }}
+                """
+            )
+        elif self._state == "past":
+            self.setStyleSheet(
+                f"""
+                QLabel {{
+                    color: rgba(203, 213, 225, 0.34);
+                    font-size: {other_px}px;
+                    font-weight: 400;
+                    background-color: {hover_bg};
+                    border-radius: 12px;
+                    padding: 6px 16px;
+                }}
+                """
+            )
+        else:  # upcoming
+            self.setStyleSheet(
+                f"""
+                QLabel {{
+                    color: rgba(226, 232, 240, 0.54);
+                    font-size: {other_px}px;
+                    font-weight: 500;
+                    background-color: {hover_bg};
+                    border-radius: 12px;
+                    padding: 6px 16px;
+                }}
+                """
+            )
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self._apply_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self._apply_style()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.line_clicked.emit(self.time_sec)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class LyricsWidget(QWidget):
+    """Displays synced auto-scrolling karaoke lyrics, plain lyrics, or empty/status text."""
+
+    line_clicked = Signal(float)
+    active_lines_changed = Signal(str, str)  # (current_line, next_line)
+    search_requested = Signal()
+
+    _PAGE_MESSAGE = 0
+    _PAGE_SYNCED = 1
+    _PAGE_PLAIN = 2
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._lines: list[LyricLine] = []
+        self._line_widgets: list[LyricLineLabel] = []
+        self._active_index: int = -2  # sentinel so first update always applies
+        self._manual_scroll_until: float = 0.0
+        self._scroll_anim: Optional[QPropertyAnimation] = None
+        self._accent_hex: str = "#38BDF8"
+        self._active_font_size: int = 19
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self._stack = QStackedWidget(self)
+        root_layout.addWidget(self._stack)
+
+        # Page 0: Message / Empty / Listening state
+        msg_page = QWidget(self)
+        msg_layout = QVBoxLayout(msg_page)
+        msg_layout.setContentsMargins(20, 24, 20, 24)
+        msg_layout.addStretch(1)
+
+        self._message_title = QLabel("Ready to spot a track", msg_page)
+        self._message_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._message_title.setWordWrap(True)
+        self._message_title.setStyleSheet(
+            "color: rgba(248, 250, 252, 0.90); font-size: 16px; font-weight: 600;"
+        )
+        msg_layout.addWidget(self._message_title)
+
+        self._message_subtitle = QLabel(
+            "Press Ctrl+Alt+S or click Identify while music is playing.",
+            msg_page,
+        )
+        self._message_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._message_subtitle.setWordWrap(True)
+        self._message_subtitle.setStyleSheet(
+            "color: rgba(203, 213, 225, 0.65); font-size: 12px; margin-top: 6px;"
+        )
+        msg_layout.addWidget(self._message_subtitle)
+
+        self._action_row_widget = QWidget(msg_page)
+        action_row = QHBoxLayout(self._action_row_widget)
+        action_row.setContentsMargins(0, 14, 0, 0)
+        action_row.setSpacing(8)
+        action_row.addStretch(1)
+
+        self._msg_search_btn = QPushButton("Search Song", self._action_row_widget)
+        self._msg_search_btn.setObjectName("ActionBtn")
+        self._msg_search_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._msg_search_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._msg_search_btn.clicked.connect(self.search_requested.emit)
+        action_row.addWidget(self._msg_search_btn)
+
+        action_row.addStretch(1)
+        self._action_row_widget.setVisible(False)
+        msg_layout.addWidget(self._action_row_widget)
+
+        msg_layout.addStretch(1)
+        self._stack.addWidget(msg_page)
+
+        # Page 1: Synced scrolling lyrics
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setObjectName("LyricsScrollArea")
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.viewport().installEventFilter(self)
+
+        self._synced_container = QWidget(self._scroll_area)
+        self._synced_layout = QVBoxLayout(self._synced_container)
+        self._synced_layout.setContentsMargins(12, 120, 12, 140)
+        self._synced_layout.setSpacing(8)
+        self._synced_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._scroll_area.setWidget(self._synced_container)
+        self._stack.addWidget(self._scroll_area)
+
+        # Page 2: Plain unsynced lyrics
+        plain_page = QWidget(self)
+        plain_layout = QVBoxLayout(plain_page)
+        plain_layout.setContentsMargins(12, 6, 12, 6)
+        plain_layout.setSpacing(6)
+
+        plain_hint = QLabel("Unsynced lyrics — scroll manually", plain_page)
+        plain_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        plain_hint.setStyleSheet(
+            "color: rgba(186, 230, 253, 0.72); font-size: 11px; font-weight: 600;"
+        )
+        plain_layout.addWidget(plain_hint)
+
+        self._plain_edit = QPlainTextEdit(plain_page)
+        self._plain_edit.setObjectName("PlainLyricsView")
+        self._plain_edit.setReadOnly(True)
+        self._plain_edit.setFrameShape(QFrame.Shape.NoFrame)
+        plain_layout.addWidget(self._plain_edit, 1)
+        self._stack.addWidget(plain_page)
+
+        self._stack.setCurrentIndex(self._PAGE_MESSAGE)
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        if watched is self._scroll_area.viewport() and event.type() == QEvent.Type.Wheel:
+            # Let the user browse freely for a few seconds before resuming auto-scroll
+            self._manual_scroll_until = time.monotonic() + 3.0
+            if self._scroll_anim and self._scroll_anim.state() == QPropertyAnimation.State.Running:
+                self._scroll_anim.stop()
+        return super().eventFilter(watched, event)
+
+    @property
+    def has_synced_lyrics(self) -> bool:
+        return bool(self._lines)
+
+    def get_plain_text(self) -> str:
+        """Return full lyrics text (from synced lines or plain view) for clipboard copying."""
+        if self._lines:
+            return "\n".join(line.text for line in self._lines if line.text.strip())
+        if self._stack.currentIndex() == self._PAGE_PLAIN:
+            return self._plain_edit.toPlainText().strip()
+        return ""
+
+    def get_last_line_time(self) -> Optional[float]:
+        """Return timestamp of the final synced lyric line, if any."""
+        if not self._lines:
+            return None
+        return self._lines[-1].time_sec
+
+    def show_message(
+        self,
+        title: str,
+        subtitle: str = "",
+        show_search: bool = False,
+    ) -> None:
+        self._clear_synced_widgets()
+        self._lines = []
+        self._active_index = -2
+        self._message_title.setText(title)
+        self._message_subtitle.setText(subtitle)
+        self._message_subtitle.setVisible(bool(subtitle))
+        self._msg_search_btn.setVisible(show_search)
+        self._action_row_widget.setVisible(show_search)
+        self._stack.setCurrentIndex(self._PAGE_MESSAGE)
+        self.active_lines_changed.emit(title, subtitle)
+
+    def set_theme_style(self, accent_hex: str, active_font_size: int) -> None:
+        self._accent_hex = accent_hex
+        self._active_font_size = max(15, min(26, int(active_font_size)))
+        for widget in self._line_widgets:
+            widget.set_theme_style(self._accent_hex, self._active_font_size)
+        if self._line_widgets:
+            QTimer.singleShot(20, self._scroll_active_to_center)
+
+    def set_lyrics(self, result: LyricsResult) -> None:
+        self._clear_synced_widgets()
+        self._lines = []
+        self._active_index = -2
+        self._manual_scroll_until = 0.0
+
+        if result.is_synced:
+            self._lines = list(result.synced_lines)
+            for line in self._lines:
+                label = LyricLineLabel(
+                    line,
+                    self._synced_container,
+                    accent_hex=self._accent_hex,
+                    active_font_size=self._active_font_size,
+                )
+                label.line_clicked.connect(self._on_line_clicked)
+                self._synced_layout.addWidget(label)
+                self._line_widgets.append(label)
+
+            self._stack.setCurrentIndex(self._PAGE_SYNCED)
+            # Scroll to top initially; update_time will immediately center the active line
+            self._scroll_area.verticalScrollBar().setValue(0)
+            self.update_time(-1.0, force=True)
+            return
+
+        if result.instrumental:
+            self.show_message("Instrumental Track", "No vocal lyrics for this song.")
+            return
+
+        if result.plain_lyrics.strip():
+            self._plain_edit.setPlainText(result.plain_lyrics.strip())
+            self._plain_edit.verticalScrollBar().setValue(0)
+            self._stack.setCurrentIndex(self._PAGE_PLAIN)
+            first_lines = [ln.strip() for ln in result.plain_lyrics.splitlines() if ln.strip()]
+            first = first_lines[0] if first_lines else "Unsynced lyrics loaded"
+            second = first_lines[1] if len(first_lines) > 1 else ""
+            self.active_lines_changed.emit(first, second)
+            return
+
+        self.show_message(
+            "Lyrics not found",
+            "Track was identified, but no lyrics matched automatically. Try searching another title or version.",
+            show_search=True,
+        )
+
+    def update_time(self, current_time: float, force: bool = False) -> None:
+        """Highlight the active lyric line for ``current_time`` and smoothly center it."""
+        if not self._lines:
+            return
+
+        new_idx = find_active_line_index(self._lines, current_time)
+        if not force and new_idx == self._active_index:
+            return
+
+        self._active_index = new_idx
+        for idx, widget in enumerate(self._line_widgets):
+            if idx == new_idx:
+                widget.set_visual_state("active")
+            elif idx == new_idx + 1:
+                widget.set_visual_state("next")
+            elif idx < new_idx:
+                widget.set_visual_state("past")
+            else:
+                widget.set_visual_state("upcoming")
+
+        current_text, next_text = self.get_overlay_lines()
+        self.active_lines_changed.emit(current_text, next_text)
+
+        if time.monotonic() >= self._manual_scroll_until:
+            # Wait a tick after style change so geometry reflects the larger active font
+            QTimer.singleShot(15, self._scroll_active_to_center)
+
+    def get_overlay_lines(self) -> tuple[str, str]:
+        """Return (current_line, next_line) for the compact 2-line gaming Overlay Mode."""
+        if not self._lines:
+            return ("", "")
+        if self._active_index < 0:
+            first = self._lines[0].text or "♪"
+            return ("♪  •  •  •", first)
+        current = self._lines[self._active_index].text or "♪  •  •  •"
+        if self._active_index + 1 < len(self._lines):
+            nxt = self._lines[self._active_index + 1].text or "♪"
+        else:
+            nxt = ""
+        return (current, nxt)
+
+    def force_recenter(self) -> None:
+        self._manual_scroll_until = 0.0
+        QTimer.singleShot(15, self._scroll_active_to_center)
+
+    def _on_line_clicked(self, target_time: float) -> None:
+        self._manual_scroll_until = 0.0
+        self.line_clicked.emit(target_time)
+
+    def _scroll_active_to_center(self) -> None:
+        if not self._line_widgets:
+            return
+
+        target_idx = self._active_index if self._active_index >= 0 else 0
+        if target_idx >= len(self._line_widgets):
+            return
+
+        target_widget = self._line_widgets[target_idx]
+        viewport_h = self._scroll_area.viewport().height()
+        if viewport_h <= 0:
+            return
+
+        widget_center_y = target_widget.y() + (target_widget.height() // 2)
+        desired_scroll = widget_center_y - (viewport_h // 2)
+
+        bar = self._scroll_area.verticalScrollBar()
+        clamped_target = max(bar.minimum(), min(bar.maximum(), desired_scroll))
+
+        if abs(bar.value() - clamped_target) <= 2:
+            return
+
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+
+        anim = QPropertyAnimation(bar, b"value", self)
+        anim.setDuration(320)
+        anim.setStartValue(bar.value())
+        anim.setEndValue(clamped_target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim = anim
+        anim.start()
+
+    def _clear_synced_widgets(self) -> None:
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+            self._scroll_anim = None
+        for w in self._line_widgets:
+            self._synced_layout.removeWidget(w)
+            w.deleteLater()
+        self._line_widgets.clear()

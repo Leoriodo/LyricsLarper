@@ -1,0 +1,249 @@
+"""Customizable theme presets, accent colors, opacity, font sizing, and persistence."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from .history import get_app_data_dir
+
+logger = logging.getLogger(__name__)
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+@dataclass(frozen=True)
+class ThemePreset:
+    """Built-in visual theme definition."""
+
+    key: str
+    name: str
+    base_rgb: tuple[int, int, int]
+    primary_rgb: tuple[int, int, int]
+    secondary_rgb: tuple[int, int, int]
+    accent_hex: str
+
+
+THEME_PRESETS: dict[str, ThemePreset] = {
+    "midnight": ThemePreset(
+        key="midnight",
+        name="Midnight Glass",
+        base_rgb=(11, 15, 28),
+        primary_rgb=(24, 58, 96),
+        secondary_rgb=(36, 26, 72),
+        accent_hex="#38BDF8",
+    ),
+    "obsidian": ThemePreset(
+        key="obsidian",
+        name="Obsidian AMOLED",
+        base_rgb=(8, 8, 12),
+        primary_rgb=(34, 24, 56),
+        secondary_rgb=(16, 14, 26),
+        accent_hex="#A78BFA",
+    ),
+    "aurora": ThemePreset(
+        key="aurora",
+        name="Aurora Emerald",
+        base_rgb=(8, 20, 22),
+        primary_rgb=(14, 76, 68),
+        secondary_rgb=(18, 42, 62),
+        accent_hex="#34D399",
+    ),
+    "sunset": ThemePreset(
+        key="sunset",
+        name="Sunset Ember",
+        base_rgb=(22, 12, 18),
+        primary_rgb=(104, 38, 48),
+        secondary_rgb=(66, 24, 56),
+        accent_hex="#FB923C",
+    ),
+    "frost": ThemePreset(
+        key="frost",
+        name="Nordic Frost",
+        base_rgb=(15, 22, 34),
+        primary_rgb=(40, 66, 98),
+        secondary_rgb=(28, 42, 70),
+        accent_hex="#60A5FA",
+    ),
+    "rose": ThemePreset(
+        key="rose",
+        name="Velvet Rose",
+        base_rgb=(22, 12, 20),
+        primary_rgb=(96, 28, 66),
+        secondary_rgb=(48, 20, 44),
+        accent_hex="#F472B6",
+    ),
+}
+
+ACCENT_SWATCHES: list[str] = [
+    "#38BDF8",  # Sky
+    "#A78BFA",  # Violet
+    "#34D399",  # Emerald
+    "#FB923C",  # Amber-Coral
+    "#F472B6",  # Rose
+    "#FACC15",  # Gold
+    "#60A5FA",  # Cobalt
+    "#F87171",  # Crimson
+]
+
+
+def normalize_hex_color(value: str, fallback: str = "#38BDF8") -> str:
+    cleaned = (value or "").strip()
+    if _HEX_COLOR_RE.match(cleaned):
+        return cleaned.upper()
+    return fallback.upper()
+
+
+def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    cleaned = normalize_hex_color(hex_color)
+    return (
+        int(cleaned[1:3], 16),
+        int(cleaned[3:5], 16),
+        int(cleaned[5:7], 16),
+    )
+
+
+@dataclass
+class ThemeConfig:
+    """User-customizable appearance settings."""
+
+    preset: str = "midnight"
+    accent_color: str = "#38BDF8"
+    background_opacity: int = 90
+    dynamic_cover_tint: bool = True
+    lyric_font_size: int = 19
+
+    def normalized(self) -> "ThemeConfig":
+        preset_key = self.preset if self.preset in THEME_PRESETS else "midnight"
+        preset_obj = THEME_PRESETS[preset_key]
+        return ThemeConfig(
+            preset=preset_key,
+            accent_color=normalize_hex_color(self.accent_color, preset_obj.accent_hex),
+            background_opacity=max(55, min(100, int(self.background_opacity))),
+            dynamic_cover_tint=bool(self.dynamic_cover_tint),
+            lyric_font_size=max(15, min(26, int(self.lyric_font_size))),
+        )
+
+    @property
+    def preset_obj(self) -> ThemePreset:
+        return THEME_PRESETS.get(self.preset, THEME_PRESETS["midnight"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self.normalized())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ThemeConfig":
+        if not isinstance(data, dict):
+            return cls()
+        preset_key = str(data.get("preset") or "midnight")
+        if preset_key not in THEME_PRESETS:
+            preset_key = "midnight"
+        default_accent = THEME_PRESETS[preset_key].accent_hex
+        try:
+            opacity = int(data.get("background_opacity", 90))
+        except (TypeError, ValueError):
+            opacity = 90
+        try:
+            font_size = int(data.get("lyric_font_size", 19))
+        except (TypeError, ValueError):
+            font_size = 19
+        return cls(
+            preset=preset_key,
+            accent_color=normalize_hex_color(str(data.get("accent_color") or default_accent), default_accent),
+            background_opacity=opacity,
+            dynamic_cover_tint=bool(data.get("dynamic_cover_tint", True)),
+            lyric_font_size=font_size,
+        ).normalized()
+
+
+def build_dynamic_theme_qss(config: ThemeConfig) -> str:
+    """Generate dynamic QSS rules applying the chosen accent color and lyric sizing."""
+    cfg = config.normalized()
+    r, g, b = hex_to_rgb(cfg.accent_color)
+    ov_cur_size = max(14, cfg.lyric_font_size - 1)
+    ov_next_size = max(11, cfg.lyric_font_size - 6)
+
+    return f"""
+QPushButton#IdentifyBtn {{
+    background-color: rgba({r}, {g}, {b}, 0.30);
+    color: #FFFFFF;
+    border: none;
+}}
+
+QPushButton#IdentifyBtn:hover {{
+    background-color: rgba({r}, {g}, {b}, 0.48);
+}}
+
+QPushButton#OffsetBadgeBtn {{
+    color: rgba({r}, {g}, {b}, 0.95);
+}}
+
+QPlainTextEdit#PlainLyricsView {{
+    selection-background-color: rgba({r}, {g}, {b}, 0.35);
+    font-size: {max(12, cfg.lyric_font_size - 4)}px;
+}}
+
+#OverlayCurrentLine {{
+    font-size: {ov_cur_size}px;
+}}
+
+#OverlayNextLine {{
+    font-size: {ov_next_size}px;
+}}
+
+#OverlayTrackMeta {{
+    color: rgba({r}, {g}, {b}, 0.90);
+}}
+
+QSlider::sub-page:horizontal {{
+    background: rgba({r}, {g}, {b}, 0.78);
+    border-radius: 3px;
+}}
+
+QSlider::handle:horizontal {{
+    background: rgb({r}, {g}, {b});
+    border: 2px solid #FFFFFF;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+}}
+
+QLineEdit#HistorySearchInput:focus {{
+    border: 1px solid rgba({r}, {g}, {b}, 0.75);
+}}
+"""
+
+
+class ThemeStore:
+    """JSON-backed persistence for user theme settings."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else (get_app_data_dir() / "theme.json")
+
+    def load(self) -> ThemeConfig:
+        if not self.path.exists():
+            return ThemeConfig()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return ThemeConfig.from_dict(raw)
+        except Exception as exc:
+            logger.warning("Failed to load theme config from %s: %s", self.path, exc)
+            return ThemeConfig()
+
+    def save(self, config: ThemeConfig) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(config.normalized().to_dict(), indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.path)
+        except Exception as exc:
+            logger.warning("Failed to save theme config to %s: %s", self.path, exc)

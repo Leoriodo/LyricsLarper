@@ -1,0 +1,242 @@
+"""Unit tests for surround downmix, title normalization, settings, screen clamping, and icon generation."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from lyricslarper.audio import (
+    downmix_int16_to_stereo,
+    list_running_audio_processes,
+    normalize_pcm_int16,
+)
+from lyricslarper.lyrics import (
+    LyricsCandidate,
+    build_music_search_urls,
+    clean_artist_name,
+    clean_track_title,
+)
+from lyricslarper.media_sync import (
+    compute_smtc_live_position,
+    detect_smtc_seek_delta,
+    smtc_matches_track,
+)
+from lyricslarper.models import LyricLine, LyricsResult, TrackInfo
+from lyricslarper.settings import AppSettings, SettingsStore, clamp_rect_to_screens
+from lyricslarper.shortcuts import generate_app_icon
+
+
+class TestSurroundDownmix:
+    def test_mono_and_stereo_passthrough(self) -> None:
+        raw = np.array([1000, -1000, 2000, -2000], dtype=np.int16).tobytes()
+        out_mono, ch_mono = downmix_int16_to_stereo(raw, 1)
+        assert ch_mono == 1
+        assert out_mono == raw
+
+        out_stereo, ch_stereo = downmix_int16_to_stereo(raw, 2)
+        assert ch_stereo == 2
+        assert out_stereo == raw
+
+    def test_5_1_and_7_1_downmix_to_stereo(self) -> None:
+        # 100 frames of 6-channel (5.1) audio
+        frames_6 = np.full((100, 6), 8000, dtype=np.int16)
+        out_6, ch_6 = downmix_int16_to_stereo(frames_6.tobytes(), 6)
+        assert ch_6 == 2
+        stereo_6 = np.frombuffer(out_6, dtype=np.int16).reshape(-1, 2)
+        assert stereo_6.shape == (100, 2)
+        assert np.all(stereo_6 > 5000)
+
+        # 100 frames of 8-channel (7.1) near full-scale -> must not wrap/overflow
+        frames_8 = np.full((100, 8), 32000, dtype=np.int16)
+        out_8, ch_8 = downmix_int16_to_stereo(frames_8.tobytes(), 8)
+        assert ch_8 == 2
+        stereo_8 = np.frombuffer(out_8, dtype=np.int16).reshape(-1, 2)
+        assert stereo_8.shape == (100, 2)
+        assert np.all(stereo_8 > 25000)
+
+    def test_empty_input_safe(self) -> None:
+        out, ch = downmix_int16_to_stereo(b"", 8)
+        assert out == b""
+        assert ch == 8
+
+    def test_peak_normalization_boosts_quiet_discord_audio_and_removes_dc(self) -> None:
+        # Quiet -26 dBFS sine wave (~1600 peak) with a DC offset of +500
+        t = np.linspace(0, 0.1, 4800, endpoint=False)
+        quiet = (1600.0 * np.sin(2 * np.pi * 440.0 * t) + 500.0).astype(np.int16)
+        norm_bytes, raw_rms, raw_peak, gain_db = normalize_pcm_int16(quiet.tobytes())
+        norm_samples = np.frombuffer(norm_bytes, dtype=np.int16)
+
+        assert raw_rms > 0.01
+        assert raw_peak < 0.08
+        assert gain_db > 15.0
+        # Output should be cleanly boosted near -1 dBFS (~29000) without clipping and near zero mean
+        assert int(np.max(np.abs(norm_samples))) > 25000
+        assert abs(float(np.mean(norm_samples))) < 10.0
+
+
+class TestLyricsNormalizationAndSearch:
+    def test_clean_track_title_strips_common_shazam_suffixes(self) -> None:
+        assert clean_track_title("Blinding Lights (feat. Rosalía)") == "Blinding Lights"
+        assert clean_track_title("Bohemian Rhapsody - Remastered 2011") == "Bohemian Rhapsody"
+        assert clean_track_title("Time (2023 Remaster) [Official Audio]") == "Time"
+        assert clean_track_title("One More Time - Radio Edit") == "One More Time"
+        assert clean_track_title("Starboy ft. Daft Punk") == "Starboy"
+        # Clean titles stay intact
+        assert clean_track_title("Midnight City") == "Midnight City"
+
+    def test_clean_artist_name(self) -> None:
+        assert clean_artist_name("The Weeknd, Daft Punk") == "The Weeknd"
+        assert clean_artist_name("Daft Punk feat. Pharrell Williams") == "Daft Punk"
+        assert clean_artist_name("Simon & Garfunkel") == "Simon & Garfunkel"
+
+    def test_music_search_urls_and_candidate_summary(self) -> None:
+        track = TrackInfo(title="Midnight City", artist="M83")
+        urls = build_music_search_urls(track)
+        assert "open.spotify.com/search/M83+Midnight+City" in urls["spotify"]
+        assert "youtube.com/results?search_query=M83+Midnight+City" in urls["youtube"]
+
+        cand = LyricsCandidate(
+            title="Midnight City",
+            artist="M83",
+            album="Hurry Up, We're Dreaming",
+            duration_sec=243.0,
+            result=LyricsResult(synced_lines=[LyricLine(1.0, "Waiting in a car")], source="lrclib"),
+        )
+        assert "[Synced]" in cand.summary_label
+        assert "4:03" in cand.summary_label
+
+
+class TestSettingsAndMultiMonitorClamping:
+    def test_settings_persistence_and_legacy_migration(self, tmp_path: Path) -> None:
+        store = SettingsStore(path=tmp_path / "settings.json")
+        default_s = store.load()
+        assert default_s.audio_source == "system"
+        assert default_s.target_process == "Discord.exe"
+
+        s = AppSettings(
+            identify_hotkey="<ctrl>+<shift>+s",
+            clickthrough_hotkey="<ctrl>+<shift>+t",
+            capture_duration=20.0,  # clamps to 12.0
+            audio_source="discord",  # migrates to "process"
+            target_process="Spotify.exe",
+            always_on_top=True,
+            auto_spot=True,
+            auto_media_sync=False,
+            normal_geometry=[120, 140, 500, 620],
+            overlay_position=[80, 90],
+        )
+        store.save(s)
+        reloaded = store.load()
+        assert reloaded.identify_hotkey == "<ctrl>+<shift>+s"
+        assert reloaded.clickthrough_hotkey == "<ctrl>+<shift>+t"
+        assert reloaded.capture_duration == 12.0
+        assert reloaded.audio_source == "process"
+        assert reloaded.target_process == "Spotify.exe"
+        assert reloaded.always_on_top is True
+        assert reloaded.auto_spot is True
+        assert reloaded.auto_media_sync is False
+        assert reloaded.normal_geometry == [120, 140, 500, 620]
+        assert reloaded.overlay_position == [80, 90]
+
+    def test_clamp_rect_to_screens_recovers_unplugged_monitor(self) -> None:
+        primary = [(0, 0, 1920, 1080)]
+        # Saved position was on an unplugged right monitor (x=2400)
+        x, y, w, h = clamp_rect_to_screens(2400, 200, 460, 600, primary)
+        assert 0 <= x <= 1920 - w
+        assert 0 <= y <= 1080 - h
+        assert (w, h) == (460, 600)
+
+        # Oversized saved window gets clamped to fit screen
+        x2, y2, w2, h2 = clamp_rect_to_screens(-100, -100, 3000, 2000, primary)
+        assert (x2, y2, w2, h2) == (0, 0, 1920, 1080)
+
+
+class TestShortcutsAndProcessList:
+    def test_generate_app_icon_creates_valid_ico(self, tmp_path: Path) -> None:
+        ico_path = generate_app_icon(tmp_path / "lyricslarper.ico")
+        assert ico_path.exists()
+        with Image.open(ico_path) as img:
+            assert img.format == "ICO"
+            assert img.size[0] >= 16
+
+    def test_list_running_audio_processes_filters_system_noise(self) -> None:
+        procs = list_running_audio_processes()
+        assert len(procs) >= 1
+        assert any(p.lower() == "discord.exe" for p in procs)
+        lows = {p.lower() for p in procs}
+        assert "svchost.exe" not in lows
+        assert "csrss.exe" not in lows
+
+
+class TestSmtcTrackMatching:
+    def test_matches_same_song_on_spotify_and_youtube(self) -> None:
+        track = TrackInfo(title="7 Years", artist="Lukas Graham")
+        assert smtc_matches_track("7 Years", "Lukas Graham", track) is True
+        assert smtc_matches_track("Lukas Graham - 7 Years [Official Music Video]", "Lukas Graham", track) is True
+
+        spanish = TrackInfo(title="Un Siglo Sin Ti", artist="Chayanne")
+        assert smtc_matches_track("Chayanne - Un Siglo Sin Ti (Vídeo Oficial)", "ChayanneVEVO", spanish) is True
+
+    def test_ignores_unrelated_videos_and_short_title_false_positives(self) -> None:
+        discord_track = TrackInfo(title="7 Years", artist="Lukas Graham")
+        assert smtc_matches_track("I Built a Mega Base in Minecraft", "SomeYouTuber", discord_track) is False
+        assert smtc_matches_track("", "", discord_track) is False
+
+        # Short / single-word title requires artist overlap so unrelated videos can't pause it
+        short_track = TrackInfo(title="Nights", artist="Frank Ocean")
+        assert smtc_matches_track("100 Nights in Survival Mode", "GamerChannel", short_track) is False
+        assert smtc_matches_track("Frank Ocean - Nights (Audio)", "YouTube", short_track) is True
+        assert smtc_matches_track("Nights", "Frank Ocean", short_track) is True
+
+
+class TestSmtcSeekTracking:
+    def test_compute_smtc_live_position_advances_when_playing_and_freezes_when_paused(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        t0 = datetime(2026, 12, 18, 16, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(seconds=12.5)
+
+        # Playing: adds elapsed wall time since last_updated_utc
+        pos = compute_smtc_live_position(
+            position_sec=30.0, end_sec=240.0, last_updated_utc=t0, is_playing=True, now_utc=t1
+        )
+        assert pos == 42.5
+
+        # Paused: does NOT advance with wall time
+        pos_paused = compute_smtc_live_position(
+            position_sec=30.0, end_sec=240.0, last_updated_utc=t0, is_playing=False, now_utc=t1
+        )
+        assert pos_paused == 30.0
+
+        # Clamped to end_sec
+        pos_clamped = compute_smtc_live_position(
+            position_sec=235.0, end_sec=240.0, last_updated_utc=t0, is_playing=True, now_utc=t1
+        )
+        assert pos_clamped == 240.0
+
+        # Empty/unsupported timeline returns None
+        assert compute_smtc_live_position(0.0, 0.0, t0, True, t1) is None
+
+    def test_detect_smtc_seek_delta_catches_skips_and_ignores_normal_jitter(self) -> None:
+        # Continuous playback with tiny 0.2s jitter -> NOT a seek
+        assert detect_smtc_seek_delta(30.0, 30.7, dt_sec=0.5, prev_playing=True, curr_playing=True) is None
+
+        # Forward skip (+45s while playing)
+        assert detect_smtc_seek_delta(30.0, 75.5, dt_sec=0.5, prev_playing=True, curr_playing=True) == 45.0
+
+        # Backward rewind (-15s while playing)
+        assert detect_smtc_seek_delta(60.0, 45.5, dt_sec=0.5, prev_playing=True, curr_playing=True) == -15.0
+
+        # Play/pause transition with normal position inside [prev_pos, prev_pos + dt] -> NOT a seek
+        assert detect_smtc_seek_delta(30.0, 30.3, dt_sec=0.5, prev_playing=True, curr_playing=False) is None
+
+        # Scrubbing timeline while paused -> detected immediately
+        assert detect_smtc_seek_delta(30.0, 120.0, dt_sec=0.5, prev_playing=False, curr_playing=False) == 90.0

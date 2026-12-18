@@ -1,0 +1,2744 @@
+"""Main frameless glassmorphic PySide6 window, Overlay Mode, tray icon, and worker thread."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import logging
+import sys
+import threading
+import time
+import webbrowser
+from ctypes import wintypes
+from pathlib import Path
+from typing import Optional
+
+import httpx
+import pyperclip
+from PIL import Image
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QCloseEvent,
+    QIcon,
+    QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QShowEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSlider,
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollBar,
+    QSizeGrip,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import (
+    APP_NAME,
+    APP_USER_AGENT,
+    DEFAULT_CAPTURE_SECONDS,
+    DEFAULT_CLICKTHROUGH_HOTKEY,
+    DEFAULT_HOTKEY,
+)
+from ..audio import (
+    LiveAudioRecorder,
+    cleanup_wav_file,
+    is_proctap_available,
+    list_running_audio_processes,
+)
+from ..demo import build_demo_track
+from ..history import HistoryEntry, HistoryStore
+from ..hotkey import GlobalHotkeyBridge
+from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
+from ..media_sync import WindowsMediaObserver, smtc_matches_track
+from ..models import (
+    AudioSourceMode,
+    LyricsResult,
+    TrackInfo,
+    compute_nudge_for_target_time,
+    compute_playback_time,
+    format_timestamp,
+)
+from ..notifier import SongNotifier
+from ..recognizer import (
+    RecognitionConfig,
+    ShazamRateLimitError,
+    fetch_cover_art_url,
+    recognize_with_fallback,
+)
+from ..settings import AppSettings, SettingsStore, clamp_rect_to_screens
+from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
+from ..theme import ThemeConfig, ThemeStore, build_dynamic_theme_qss, hex_to_rgb
+from .history_panel import HistoryPanel
+from .icons import IconButton, render_vector_icon
+from .lyrics_picker_panel import LyricsPickerPanel
+from .lyrics_widget import LyricLineLabel, LyricsWidget
+from .settings_panel import SettingsPanel
+from .theme_panel import ThemePanel
+from .win32_window import (
+    DEFAULT_RESIZE_BORDER_DIP,
+    HTCAPTION,
+    HTCLIENT,
+    HTMAXBUTTON,
+    HTTRANSPARENT,
+    IDC_ARROW,
+    IDC_HAND,
+    IDC_IBEAM,
+    WM_GETMINMAXINFO,
+    WM_MOUSELEAVE,
+    WM_NCCALCSIZE,
+    WM_NCHITTEST,
+    WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP,
+    WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE,
+    WM_SETCURSOR,
+    apply_frameless_snap_style,
+    apply_window_ico,
+    compute_resize_hittest,
+    destroy_hicons,
+    extract_signed_lparam_xy,
+    get_maximized_frame_padding_px,
+    get_window_rect,
+    handle_get_minmax_info,
+    set_click_through_style,
+    set_topmost_style,
+    set_win32_cursor,
+    show_window_maximize_toggle,
+    track_nc_mouse_leave,
+)
+
+logger = logging.getLogger(__name__)
+
+# Default ambient gradient colors (deep slate-blue & indigo)
+DEFAULT_AMBIENT_PRIMARY = QColor(24, 58, 96)
+DEFAULT_AMBIENT_SECONDARY = QColor(36, 26, 72)
+
+
+def extract_ambient_colors(image_bytes: bytes) -> tuple[QColor, QColor]:
+    """Extract two moody, readable ambient gradient colors from cover art bytes."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        small = img.resize((32, 32), Image.Resampling.BILINEAR)
+        pixels = list(small.getdata())
+        if not pixels:
+            return DEFAULT_AMBIENT_PRIMARY, DEFAULT_AMBIENT_SECONDARY
+
+        # Split upper and lower halves and boost/clamp luminance for dark-UI readability
+        mid = len(pixels) // 2
+        top_avg = _average_vibrant_rgb(pixels[:mid])
+        bot_avg = _average_vibrant_rgb(pixels[mid:])
+        return _tone_for_ambient(*top_avg), _tone_for_ambient(*bot_avg)
+    except Exception as exc:
+        logger.debug("Cover art color extraction failed: %s", exc)
+        return DEFAULT_AMBIENT_PRIMARY, DEFAULT_AMBIENT_SECONDARY
+
+
+def _average_vibrant_rgb(pixels: list[tuple[int, int, int]]) -> tuple[int, int, int]:
+    total_r = total_g = total_b = total_w = 0.0
+    for r, g, b in pixels:
+        mx = max(r, g, b)
+        mn = min(r, g, b)
+        sat = (mx - mn) / 255.0
+        # Weight vibrant pixels higher so gray borders don't wash out the accent
+        weight = 0.25 + (sat * sat * 2.5)
+        total_r += r * weight
+        total_g += g * weight
+        total_b += b * weight
+        total_w += weight
+    if total_w <= 0:
+        return (28, 56, 92)
+    return (int(total_r / total_w), int(total_g / total_w), int(total_b / total_w))
+
+
+def _tone_for_ambient(r: int, g: int, b: int) -> QColor:
+    color = QColor(r, g, b)
+    h, s, v, _ = color.getHsvF()
+    if h < 0:
+        h = 0.58
+    # Keep saturation vivid enough to feel alive, but value subdued so white text pops
+    s = min(0.82, max(0.32, s * 1.15))
+    v = min(0.42, max(0.18, v * 0.65))
+    toned = QColor()
+    toned.setHsvF(h, s, v, 1.0)
+    return toned
+
+
+def create_rounded_pixmap(image_bytes: bytes, size: int = 64, radius: int = 12) -> Optional[QPixmap]:
+    """Decode cover-art bytes into a crisp rounded-corner QPixmap."""
+    pix = QPixmap()
+    if not pix.loadFromData(image_bytes):
+        return None
+
+    scaled = pix.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    # Center-crop to exact square
+    x_off = max(0, (scaled.width() - size) // 2)
+    y_off = max(0, (scaled.height() - size) // 2)
+    cropped = scaled.copy(x_off, y_off, size, size)
+
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, cropped)
+    painter.end()
+    return out
+
+
+_TRAY_ICON_CACHE: dict[bool, QIcon] = {}
+
+
+def create_tray_icon(listening: bool = False) -> QIcon:
+    """Build (and cache) a crisp multi-resolution LyricsLarper icon (violet idle / amber listening)."""
+    cached = _TRAY_ICON_CACHE.get(listening)
+    if cached is not None and not cached.isNull():
+        return cached
+    icon = QIcon()
+    base_img = render_app_icon_image(size=256, listening=listening)
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        scaled = base_img if size == 256 else base_img.resize((size, size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        scaled.save(buf, format="PNG")
+        pix = QPixmap()
+        if pix.loadFromData(buf.getvalue(), "PNG"):
+            icon.addPixmap(pix)
+    _TRAY_ICON_CACHE[listening] = icon
+    return icon
+
+
+def _is_interactive_widget(widget: Optional[QWidget], root: QWidget) -> bool:
+    """Return True if ``widget`` (or an ancestor inside ``root``) handles clicks/scrolls."""
+    interactive_types = (
+        QAbstractButton,
+        QAbstractSlider,
+        QScrollBar,
+        QPlainTextEdit,
+        QSizeGrip,
+        QLineEdit,
+        QComboBox,
+        LyricLineLabel,
+    )
+    curr = widget
+    while curr is not None and curr is not root:
+        if isinstance(curr, interactive_types):
+            return True
+        curr = curr.parentWidget()
+    return False
+
+
+class ListeningPulseWidget(QWidget):
+    """Animated ambient status dot that pulses with concentric ripples while listening."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(22, 22)
+        self._listening = False
+        self._phase = 0.0
+        self._accent_color = QColor("#38BDF8")
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_accent_color(self, hex_color: str) -> None:
+        self._accent_color = QColor(hex_color)
+        self.update()
+
+    def set_listening(self, listening: bool) -> None:
+        self._listening = listening
+        if listening:
+            self._phase = 0.0
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.045) % 1.0
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+
+        if self._listening:
+            # Two staggered amber ripple rings
+            for offset in (0.0, 0.5):
+                p = (self._phase + offset) % 1.0
+                radius = 4.0 + p * 6.5
+                alpha = int((1.0 - p) * 180)
+                ring_color = QColor(245, 158, 11, alpha)
+                painter.setPen(QPen(ring_color, 1.6))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#F59E0B"))
+            painter.drawEllipse(QRectF(cx - 4.0, cy - 4.0, 8.0, 8.0))
+        else:
+            # Calm accent-colored glow dot
+            glow = QColor(self._accent_color)
+            glow.setAlpha(60)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QRectF(cx - 7.0, cy - 7.0, 14.0, 14.0))
+            painter.setBrush(self._accent_color)
+            painter.drawEllipse(QRectF(cx - 3.8, cy - 3.8, 7.6, 7.6))
+
+
+class ElidedLabel(QLabel):
+    """QLabel that gracefully elides overflowing single-line text with an ellipsis (…)."""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._full_text = text
+        self.setMinimumWidth(10)
+        super().setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = text or ""
+        self._update_elided()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        avail = max(20, self.width() - 2)
+        elided = self.fontMetrics().elidedText(
+            self._full_text,
+            Qt.TextElideMode.ElideRight,
+            avail,
+        )
+        super().setText(elided)
+
+
+class AudioLevelBar(QWidget):
+    """Slim real-time animated audio input level meter shown while capturing."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(6)
+        self._level = 0.0
+        self._display_level = 0.0
+        self._accent = QColor("#F59E0B")
+        self._decay_timer = QTimer(self)
+        self._decay_timer.setInterval(33)
+        self._decay_timer.timeout.connect(self._tick)
+
+    def set_level(self, value: float) -> None:
+        self._level = max(0.0, min(1.0, float(value)))
+        if self._level > self._display_level:
+            self._display_level = self._level
+        if not self._decay_timer.isActive():
+            self._decay_timer.start()
+        self.update()
+
+    def reset(self) -> None:
+        self._level = 0.0
+        self._display_level = 0.0
+        self._decay_timer.stop()
+        self.update()
+
+    def _tick(self) -> None:
+        self._display_level = self._display_level * 0.82 + self._level * 0.18
+        if self._display_level < 0.01 and self._level < 0.01:
+            self._display_level = 0.0
+            self._decay_timer.stop()
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        r = h / 2.0
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 24))
+        painter.drawRoundedRect(QRectF(0, 0, w, h), r, r)
+
+        fill_w = max(0.0, w * self._display_level)
+        if fill_w >= 2.0:
+            grad = QLinearGradient(0, 0, w, 0)
+            grad.setColorAt(0.0, QColor("#38BDF8"))
+            grad.setColorAt(0.6, QColor("#F59E0B"))
+            grad.setColorAt(1.0, QColor("#F43F5E"))
+            painter.setBrush(QBrush(grad))
+            painter.drawRoundedRect(QRectF(0, 0, fill_w, h), r, r)
+
+
+class IdentifyWorker(QThread):
+    """Background worker for audio capture -> multi-engine recognition -> cover art + lyrics."""
+
+    stage_changed = Signal(str)
+    level_changed = Signal(float)
+    download_progress = Signal(float, float, float)  # (fraction 0..1 or <0 to hide, dl_mb, total_mb)
+    track_identified = Signal(object, float, str, str)  # (TrackInfo, capture_started_at, status_note, source)
+    cover_art_loaded = Signal(bytes)
+    toast_ready = Signal(object, bytes)  # (TrackInfo, cover_art_bytes)
+    lyrics_loaded = Signal(object)  # LyricsResult
+    failed = Signal(str, str)  # (title, detail)
+
+    def __init__(
+        self,
+        source: AudioSourceMode,
+        duration_sec: float,
+        process_name: str = "Discord.exe",
+        recognition_config: Optional[RecognitionConfig] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._source = source
+        self._duration_sec = duration_sec
+        self._process_name = process_name or "Discord.exe"
+        self._recognition_config = recognition_config or RecognitionConfig()
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        source_label = (
+            self._process_name
+            if self._source in (AudioSourceMode.PROCESS, AudioSourceMode.DISCORD)
+            else "System Audio"
+        )
+        self.stage_changed.emit(f"Listening ({source_label})...")
+
+        try:
+            track: Optional[TrackInfo] = None
+            pre_lyrics: Optional[LyricsResult] = None
+            matched_started_at = 0.0
+            matched_note = ""
+            matched_source = self._source.value
+
+            with LiveAudioRecorder(
+                source=self._source,
+                process_name=self._process_name,
+                on_level=self.level_changed.emit,
+            ) as recorder:
+                if not recorder.wait_until_elapsed(self._duration_sec, self._cancel_event):
+                    return
+
+                snap = recorder.snapshot_wav()
+                try:
+                    if snap.is_silent:
+                        note = snap.status_note or "Play music on your active output device and try again."
+                        self.failed.emit("No audio detected", note)
+                        return
+
+                    track, pre_lyrics = recognize_with_fallback(
+                        snap.wav_path,
+                        config=self._recognition_config,
+                        cancel_event=self._cancel_event,
+                        on_stage=self.stage_changed.emit,
+                        on_download_progress=self.download_progress.emit,
+                        timeout_sec=8.0,
+                    )
+                    matched_started_at = snap.capture_started_at
+                    matched_note = snap.status_note
+                    matched_source = snap.source_used.value
+                finally:
+                    cleanup_wav_file(snap.wav_path)
+
+            if self._cancel_event.is_set():
+                return
+
+            if track is None:
+                detail = (
+                    "Neither Shazam nor the local Vocal AI matched this clip. "
+                    "Try again during a clear vocal/chorus section, or click Search Song."
+                )
+                self.failed.emit("Couldn't identify track", detail)
+                return
+
+            # Emit track immediately so sync timer & header update right away
+            self.track_identified.emit(
+                track,
+                matched_started_at,
+                matched_note,
+                matched_source,
+            )
+
+            # Fetch cover art (falling back to iTunes Search API if needed)
+            if pre_lyrics is None:
+                self.stage_changed.emit("Fetching synced lyrics...")
+            art_bytes = b""
+            art_url = track.cover_art_url
+            if not art_url and not self._cancel_event.is_set():
+                art_url = fetch_cover_art_url(track.title, track.artist)
+                if art_url:
+                    track.cover_art_url = art_url
+            if art_url:
+                downloaded = self._download_cover_art(art_url)
+                if downloaded and not self._cancel_event.is_set():
+                    art_bytes = downloaded
+                    self.cover_art_loaded.emit(downloaded)
+
+            if not self._cancel_event.is_set():
+                self.toast_ready.emit(track, art_bytes)
+
+            lyrics = pre_lyrics if pre_lyrics is not None else LyricsFetcher().fetch(track)
+            if not self._cancel_event.is_set():
+                self.lyrics_loaded.emit(lyrics)
+
+        except ShazamRateLimitError as exc:
+            self.failed.emit("Shazam rate-limited", str(exc))
+        except Exception as exc:
+            logger.exception("Identification pipeline error")
+            self.failed.emit("Audio capture error", str(exc))
+
+    @staticmethod
+    def _download_cover_art(url: str) -> Optional[bytes]:
+        try:
+            with httpx.Client(
+                timeout=6.0,
+                headers={"User-Agent": APP_USER_AGENT},
+                follow_redirects=True,
+            ) as client:
+                resp = client.get(url)
+                if resp.status_code == 200 and resp.content:
+                    return resp.content
+        except Exception as exc:
+            logger.debug("Cover art download failed: %s", exc)
+        return None
+
+
+class HistoryLyricsWorker(QThread):
+    """Background worker that fetches cover art & lyrics for a saved or manual track."""
+
+    cover_art_loaded = Signal(bytes)
+    lyrics_loaded = Signal(object)  # LyricsResult
+
+    def __init__(
+        self,
+        track: TrackInfo,
+        fetch_lyrics: bool = True,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._track = track
+        self._fetch_lyrics = fetch_lyrics
+
+    def run(self) -> None:
+        art_url = self._track.cover_art_url
+        if not art_url:
+            art_url = fetch_cover_art_url(self._track.title, self._track.artist)
+            if art_url:
+                self._track.cover_art_url = art_url
+        if art_url:
+            art = IdentifyWorker._download_cover_art(art_url)
+            if art:
+                self.cover_art_loaded.emit(art)
+        if self._fetch_lyrics:
+            lyrics = LyricsFetcher().fetch(self._track)
+            self.lyrics_loaded.emit(lyrics)
+
+
+class MainWindow(QWidget):
+    """Frameless dark translucent LyricsLarper window with tray icon, history, themes & Overlay Mode."""
+
+    _VIEW_LYRICS = 0
+    _VIEW_HISTORY = 1
+    _VIEW_THEME = 2
+    _VIEW_SETTINGS = 3
+    _VIEW_LYRICS_PICKER = 4
+
+    def __init__(
+        self,
+        hotkey: Optional[str] = None,
+        clickthrough_hotkey: Optional[str] = None,
+        capture_duration: Optional[float] = None,
+        hotkey_override: Optional[str] = None,
+        clickthrough_hotkey_override: Optional[str] = None,
+        duration_override: Optional[float] = None,
+        demo_mode: bool = False,
+        start_minimized: bool = False,
+        history_path: Optional[Path] = None,
+        theme_path: Optional[Path] = None,
+        settings_path: Optional[Path] = None,
+    ) -> None:
+        super().__init__()
+        self._demo_mode = demo_mode
+
+        # Persistence stores
+        self._settings_store = SettingsStore(path=settings_path)
+        self._settings: AppSettings = self._settings_store.load()
+        self._history_store = HistoryStore(path=history_path)
+        self._theme_store = ThemeStore(path=theme_path)
+        self._theme_config: ThemeConfig = self._theme_store.load()
+        self._base_qss: str = ""
+        self._last_cover_colors: Optional[tuple[QColor, QColor]] = None
+        self._demo_history_dismissed = False
+        self._max_btn_pressed = False
+        self._icon_buttons: list[IconButton] = []
+        self._hovered_client_widget: Optional[QWidget] = None
+        self._app_ico_path: Optional[str] = self._ensure_app_ico()
+        self._win32_hicons: tuple[int, int] = (0, 0)
+
+        # Resolve effective hotkeys & capture duration (explicit CLI args override saved settings)
+        eff_hotkey = hotkey_override or hotkey or self._settings.identify_hotkey or DEFAULT_HOTKEY
+        eff_ct = (
+            clickthrough_hotkey_override
+            if clickthrough_hotkey_override is not None
+            else (clickthrough_hotkey if clickthrough_hotkey is not None else self._settings.clickthrough_hotkey)
+        )
+        eff_dur = (
+            duration_override
+            if duration_override is not None
+            else (capture_duration if capture_duration is not None else self._settings.capture_duration)
+        )
+
+        self._hotkey_str = eff_hotkey
+        self._hotkey_pretty = GlobalHotkeyBridge.human_readable(eff_hotkey)
+        self._clickthrough_hotkey_str = (eff_ct or "").strip() or None
+        self._clickthrough_hotkey_pretty = GlobalHotkeyBridge.human_readable(
+            self._clickthrough_hotkey_str
+        )
+        self._capture_duration = max(4.0, min(12.0, float(eff_dur)))
+
+        # Recognition & sync state
+        self._identify_lock = threading.Lock()
+        self._worker: Optional[IdentifyWorker] = None
+        self._history_worker: Optional[HistoryLyricsWorker] = None
+        self._current_track: Optional[TrackInfo] = None
+        self._capture_started_at: float = 0.0
+        self._user_nudge_sec: float = 0.0
+        self._is_paused: bool = False
+        self._paused_at_time: float = 0.0
+        self._auto_spot_cooldown_until: float = 0.0
+        self._target_process: str = self._settings.target_process
+        self._source_mode = (
+            AudioSourceMode.PROCESS
+            if self._settings.audio_source == "process"
+            else AudioSourceMode.SYSTEM
+        )
+        self._proctap_ok = is_proctap_available()
+
+        # Window chrome / mode state
+        self._drag_offset: Optional[QPoint] = None
+        self._overlay_mode = False
+        self._click_through = False
+        self._always_on_top = False
+        self._pre_overlay_size = (460, 600)
+        self._pre_overlay_pos: Optional[QPoint] = None
+        self._pre_overlay_pin = False
+        self._quitting = False
+
+        # Dynamic ambient gradient state initialized from active theme preset
+        preset = self._theme_config.preset_obj
+        self._ambient_c1 = QColor(*preset.primary_rgb)
+        self._ambient_c2 = QColor(*preset.secondary_rgb)
+        self._target_c1 = QColor(*preset.primary_rgb)
+        self._target_c2 = QColor(*preset.secondary_rgb)
+        self._color_anim_timer = QTimer(self)
+        self._color_anim_timer.setInterval(25)
+        self._color_anim_timer.timeout.connect(self._step_ambient_colors)
+
+        # Real-time 40ms lyric sync clock
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(40)
+        self._sync_timer.timeout.connect(self._on_sync_tick)
+
+        self._setup_window()
+        self._load_base_stylesheet()
+        self._build_ui()
+        self._setup_notifier()
+        self._setup_tray()
+        self._setup_hotkey()
+        self._setup_media_observer()
+        self._restore_persisted_state()
+        self.apply_theme(self._theme_config, persist=False)
+        self._refresh_history_panel()
+
+        if demo_mode:
+            QTimer.singleShot(120, self.load_demo_track)
+
+        if start_minimized:
+            self.hide()
+        else:
+            self.show()
+
+    # ------------------------------------------------------------------
+    # Window & UI Construction
+    # ------------------------------------------------------------------
+
+    def _setup_window(self) -> None:
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(create_tray_icon(listening=False))
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.resize(490, 610)
+        self.setMinimumSize(420, 440)
+
+    def _load_base_stylesheet(self) -> None:
+        qss_path = Path(__file__).with_name("styles.qss")
+        if not qss_path.exists():
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                qss_path = Path(meipass) / "lyricslarper" / "ui" / "styles.qss"
+        if qss_path.exists():
+            try:
+                self._base_qss = qss_path.read_text(encoding="utf-8")
+            except Exception as exc:
+                logger.warning("Failed to load styles.qss: %s", exc)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 12, 16, 16)
+        outer.setSpacing(0)
+        self._outer_layout = outer
+
+        self._mode_stack = QStackedWidget(self)
+        outer.addWidget(self._mode_stack, 1)
+
+        # ---- Page 0: Full Mode (Minimal Apple Music / Fluent Glass Layout) ----
+        full_page = QWidget(self)
+        self._full_page = full_page
+        full_layout = QVBoxLayout(full_page)
+        full_layout.setContentsMargins(0, 0, 0, 0)
+        full_layout.setSpacing(12)
+
+        # 1. Airy Top Bar: Brand + Single Source Pill | Ghost Icon Controls
+        title_bar = QWidget(full_page)
+        title_bar.setObjectName("TitleBar")
+        title_bar.setFixedHeight(32)
+        self._title_bar = title_bar
+        title_row = QHBoxLayout(title_bar)
+        title_row.setContentsMargins(2, 0, 0, 0)
+        title_row.setSpacing(4)
+
+        self._pulse = ListeningPulseWidget(title_bar)
+        title_row.addWidget(self._pulse)
+
+        app_title = QLabel(APP_NAME, title_bar)
+        app_title.setObjectName("AppTitle")
+        title_row.addWidget(app_title)
+
+        title_row.addSpacing(4)
+
+        # Single compact Source selector pill (replaces 3 crowded widgets)
+        self._source_pill_btn = QPushButton("System  ▾", title_bar)
+        self._source_pill_btn.setObjectName("SourcePillBtn")
+        self._source_pill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._source_pill_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._source_pill_btn.setToolTip("Switch between System Audio and per-app capture")
+        self._source_menu = QMenu(self)
+        self._source_menu.aboutToShow.connect(self._populate_source_menu)
+        self._source_pill_btn.setMenu(self._source_menu)
+        title_row.addWidget(self._source_pill_btn)
+
+        title_row.addStretch(1)
+
+        self._history_btn = IconButton(
+            "history", "Song History", size=28, icon_size=15, checkable=True, parent=title_bar
+        )
+        self._history_btn.clicked.connect(
+            lambda checked: self.set_active_view(self._VIEW_HISTORY if checked else self._VIEW_LYRICS)
+        )
+        title_row.addWidget(self._history_btn)
+
+        self._settings_btn = IconButton(
+            "settings",
+            "Settings & Theme Customization",
+            size=28,
+            icon_size=15,
+            checkable=True,
+            parent=title_bar,
+        )
+        self._settings_btn.clicked.connect(
+            lambda checked: self.set_active_view(self._VIEW_SETTINGS if checked else self._VIEW_LYRICS)
+        )
+        title_row.addWidget(self._settings_btn)
+
+        sep1 = QFrame(title_bar)
+        sep1.setObjectName("TitleSep")
+        title_row.addWidget(sep1)
+
+        self._pin_btn = IconButton(
+            "pin", "Always on Top", size=28, icon_size=15, checkable=True, parent=title_bar
+        )
+        self._pin_btn.toggled.connect(self.set_always_on_top)
+        title_row.addWidget(self._pin_btn)
+
+        self._overlay_btn = IconButton(
+            "overlay",
+            "Compact 2-Line Overlay Mode",
+            size=28,
+            icon_size=15,
+            checkable=True,
+            parent=title_bar,
+        )
+        self._overlay_btn.toggled.connect(self.set_overlay_mode)
+        title_row.addWidget(self._overlay_btn)
+
+        sep2 = QFrame(title_bar)
+        sep2.setObjectName("TitleSep")
+        title_row.addWidget(sep2)
+
+        self._min_btn = IconButton(
+            "minimize", "Minimize to System Tray", size=28, icon_size=15, parent=title_bar
+        )
+        self._min_btn.clicked.connect(self.minimize_to_tray)
+        title_row.addWidget(self._min_btn)
+
+        self._max_btn = IconButton(
+            "maximize",
+            "Maximize / Restore (hover for Windows 11 Snap Layouts)",
+            size=28,
+            icon_size=15,
+            parent=title_bar,
+        )
+        self._max_btn.clicked.connect(self.toggle_maximize)
+        title_row.addWidget(self._max_btn)
+
+        self._close_btn = IconButton(
+            "close",
+            "Hide to Tray (use tray menu → Quit to exit)",
+            size=28,
+            icon_size=15,
+            danger_hover=True,
+            parent=title_bar,
+        )
+        self._close_btn.clicked.connect(self.minimize_to_tray)
+        title_row.addWidget(self._close_btn)
+
+        full_layout.addWidget(title_bar)
+
+        # 2. Clean Now-Playing Card (Cover Art + Track Meta + Hero Spot Pill + ••• Menu)
+        np_card = QFrame(full_page)
+        np_card.setObjectName("NowPlayingCard")
+        track_row = QHBoxLayout(np_card)
+        track_row.setContentsMargins(10, 10, 10, 10)
+        track_row.setSpacing(12)
+
+        self._cover_label = QLabel(np_card)
+        self._cover_label.setObjectName("CoverArtLabel")
+        self._cover_label.setFixedSize(56, 56)
+        self._cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._cover_label.setPixmap(
+            render_vector_icon("wave", color="#94A3B8", size=24).pixmap(24, 24)
+        )
+        track_row.addWidget(self._cover_label)
+
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(0, 0, 0, 0)
+        meta_col.setSpacing(2)
+        meta_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        self._track_title_label = ElidedLabel("Ready to listen", np_card)
+        self._track_title_label.setObjectName("TrackTitle")
+        meta_col.addWidget(self._track_title_label)
+
+        self._track_artist_label = ElidedLabel(
+            f"Press {self._hotkey_pretty} or click Spot", np_card
+        )
+        self._track_artist_label.setObjectName("TrackArtist")
+        meta_col.addWidget(self._track_artist_label)
+
+        self._track_album_label = ElidedLabel("", np_card)
+        self._track_album_label.setObjectName("TrackAlbum")
+        self._track_album_label.setVisible(False)
+        meta_col.addWidget(self._track_album_label)
+
+        track_row.addLayout(meta_col, 1)
+
+        # Hero Spot CTA + single ••• overflow actions button
+        self._identify_btn = QPushButton(" Spot", np_card)
+        self._identify_btn.setObjectName("IdentifyBtn")
+        self._identify_btn.setIcon(render_vector_icon("wave", color="#FFFFFF", size=15))
+        self._identify_btn.setIconSize(QSize(15, 15))
+        self._identify_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._identify_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._identify_btn.setToolTip(f"Identify playing audio ({self._hotkey_pretty})")
+        self._identify_btn.clicked.connect(self.trigger_identify)
+        track_row.addWidget(self._identify_btn)
+
+        self._cancel_btn = QPushButton("Cancel", np_card)
+        self._cancel_btn.setObjectName("CancelBtn")
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._cancel_btn.setToolTip("Cancel active audio capture")
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self.cancel_identify)
+        track_row.addWidget(self._cancel_btn)
+
+        self._more_btn = IconButton(
+            "more", "Track Actions (Search Song, Copy, Open in Spotify/YouTube)", size=32, icon_size=16, parent=np_card
+        )
+        self._more_btn.setEnabled(True)
+        self._more_menu = QMenu(self)
+
+        self._act_switch_lyrics = QAction("Search Song / Switch Lyrics...", self)
+        self._act_switch_lyrics.triggered.connect(self.open_lyrics_picker)
+        self._more_menu.addAction(self._act_switch_lyrics)
+
+        self._more_menu.addSeparator()
+
+        self._act_copy_track = QAction("Copy Track Name", self)
+        self._act_copy_track.setEnabled(False)
+        self._act_copy_track.triggered.connect(self.copy_current_track)
+        self._more_menu.addAction(self._act_copy_track)
+
+        self._act_copy_lyrics = QAction("Copy Full Lyrics", self)
+        self._act_copy_lyrics.setEnabled(False)
+        self._act_copy_lyrics.triggered.connect(self.copy_current_lyrics)
+        self._more_menu.addAction(self._act_copy_lyrics)
+
+        self._more_menu.addSeparator()
+
+        self._open_shazam_act = QAction("Open Track Link", self)
+        self._open_shazam_act.setEnabled(False)
+        self._open_shazam_act.triggered.connect(self.open_current_link)
+        self._more_menu.addAction(self._open_shazam_act)
+
+        self._open_spotify_act = QAction("Search on Spotify", self)
+        self._open_spotify_act.setEnabled(False)
+        self._open_spotify_act.triggered.connect(lambda: self.open_music_search("spotify"))
+        self._more_menu.addAction(self._open_spotify_act)
+
+        self._open_youtube_act = QAction("Search on YouTube", self)
+        self._open_youtube_act.setEnabled(False)
+        self._open_youtube_act.triggered.connect(lambda: self.open_music_search("youtube"))
+        self._more_menu.addAction(self._open_youtube_act)
+
+        self._more_btn.clicked.connect(self._show_more_menu)
+        track_row.addWidget(self._more_btn)
+
+        full_layout.addWidget(np_card)
+
+        # Live audio input level meter (visible only while listening)
+        self._level_bar = AudioLevelBar(full_page)
+        self._level_bar.setVisible(False)
+        full_layout.addWidget(self._level_bar)
+
+        # Compact AI model download progress bar (visible only during one-time model download)
+        self._dl_progress_box = QWidget(full_page)
+        dl_box_layout = QVBoxLayout(self._dl_progress_box)
+        dl_box_layout.setContentsMargins(2, 0, 2, 2)
+        dl_box_layout.setSpacing(4)
+
+        self._dl_progress_lbl = QLabel("Downloading Vocal AI model...", self._dl_progress_box)
+        self._dl_progress_lbl.setObjectName("DownloadStatusLabel")
+        dl_box_layout.addWidget(self._dl_progress_lbl)
+
+        self._dl_progress_bar = QProgressBar(self._dl_progress_box)
+        self._dl_progress_bar.setObjectName("ModelDownloadBar")
+        self._dl_progress_bar.setRange(0, 100)
+        self._dl_progress_bar.setValue(0)
+        self._dl_progress_bar.setTextVisible(False)
+        dl_box_layout.addWidget(self._dl_progress_bar)
+
+        self._dl_progress_box.setVisible(False)
+        full_layout.addWidget(self._dl_progress_box)
+
+        # 3. Expansive Main Content Area: Lyrics / History / Theme / Settings / Lyrics Picker
+        self._content_stack = QStackedWidget(full_page)
+
+        self._lyrics_widget = LyricsWidget(self._content_stack)
+        self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
+        self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
+        self._lyrics_widget.search_requested.connect(self.open_lyrics_picker)
+        self._content_stack.addWidget(self._lyrics_widget)
+
+        self._history_panel = HistoryPanel(self._content_stack)
+        self._history_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
+        self._history_panel.load_entry_lyrics.connect(self._on_history_entry_open_lyrics)
+        self._history_panel.clear_requested.connect(self._on_history_clear)
+        self._history_panel.delete_entry_requested.connect(self._on_history_delete)
+        self._history_panel.status_message.connect(self._set_status)
+        self._content_stack.addWidget(self._history_panel)
+
+        self._theme_panel = ThemePanel(self._theme_config, self._content_stack)
+        self._theme_panel.theme_changed.connect(lambda cfg: self.apply_theme(cfg, persist=True))
+        self._theme_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
+        self._theme_panel.switch_to_settings.connect(lambda: self.set_active_view(self._VIEW_SETTINGS))
+        self._content_stack.addWidget(self._theme_panel)
+
+        self._settings_panel = SettingsPanel(self._settings, self._content_stack)
+        self._settings_panel.settings_changed.connect(self.apply_settings)
+        self._settings_panel.hotkeys_apply_requested.connect(self.rebind_hotkeys)
+        self._settings_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
+        self._settings_panel.switch_to_theme.connect(lambda: self.set_active_view(self._VIEW_THEME))
+        self._settings_panel.status_message.connect(self._set_status)
+        self._settings_panel.relaunch_requested.connect(self.relaunch_application)
+        self._content_stack.addWidget(self._settings_panel)
+
+        self._lyrics_picker_panel = LyricsPickerPanel(self._content_stack)
+        self._lyrics_picker_panel.candidate_selected.connect(self._on_lyrics_candidate_selected)
+        self._lyrics_picker_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
+        self._content_stack.addWidget(self._lyrics_picker_panel)
+
+        self._content_stack.setCurrentIndex(self._VIEW_LYRICS)
+        full_layout.addWidget(self._content_stack, 1)
+
+        # 4. Floating Bottom Playback & Sync Dock (Apple Music / Cider Island style)
+        dock = QFrame(full_page)
+        dock.setObjectName("PlaybackDock")
+        dock.setFixedHeight(44)
+        footer_row = QHBoxLayout(dock)
+        footer_row.setContentsMargins(8, 6, 8, 6)
+        footer_row.setSpacing(8)
+
+        self._play_pause_btn = IconButton(
+            "pause",
+            "Pause / Resume lyric sync clock (Space)",
+            size=32,
+            icon_size=14,
+            filled_primary=True,
+            parent=dock,
+        )
+        self._play_pause_btn.setEnabled(False)
+        self._play_pause_btn.clicked.connect(self.toggle_pause_sync)
+        footer_row.addWidget(self._play_pause_btn)
+
+        self._timer_label = QLabel("0:00", dock)
+        self._timer_label.setObjectName("TimerLabel")
+        footer_row.addWidget(self._timer_label)
+
+        self._status_label = ElidedLabel(self._hotkey_pretty, dock)
+        self._status_label.setObjectName("StatusLabel")
+        self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        footer_row.addWidget(self._status_label, 1)
+
+        nudge_capsule = QFrame(dock)
+        nudge_capsule.setObjectName("NudgeCapsule")
+        nudge_layout = QHBoxLayout(nudge_capsule)
+        nudge_layout.setContentsMargins(2, 2, 2, 2)
+        nudge_layout.setSpacing(0)
+
+        self._nudge_back_btn = QPushButton("-0.5s", nudge_capsule)
+        self._nudge_back_btn.setObjectName("NudgeBtn")
+        self._nudge_back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._nudge_back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._nudge_back_btn.setToolTip("Shift lyrics 0.5s earlier")
+        self._nudge_back_btn.setEnabled(False)
+        self._nudge_back_btn.clicked.connect(lambda: self.nudge_sync(-0.5))
+        nudge_layout.addWidget(self._nudge_back_btn)
+
+        self._offset_badge_btn = QPushButton("0.0s", nudge_capsule)
+        self._offset_badge_btn.setObjectName("OffsetBadgeBtn")
+        self._offset_badge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._offset_badge_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._offset_badge_btn.setToolTip("Current sync nudge (click to reset to 0.0s)")
+        self._offset_badge_btn.setEnabled(False)
+        self._offset_badge_btn.clicked.connect(self.reset_sync_nudge)
+        nudge_layout.addWidget(self._offset_badge_btn)
+
+        self._nudge_fwd_btn = QPushButton("+0.5s", nudge_capsule)
+        self._nudge_fwd_btn.setObjectName("NudgeBtn")
+        self._nudge_fwd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._nudge_fwd_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._nudge_fwd_btn.setToolTip("Shift lyrics 0.5s later")
+        self._nudge_fwd_btn.setEnabled(False)
+        self._nudge_fwd_btn.clicked.connect(lambda: self.nudge_sync(0.5))
+        nudge_layout.addWidget(self._nudge_fwd_btn)
+
+        footer_row.addWidget(nudge_capsule)
+        full_layout.addWidget(dock)
+
+        self._mode_stack.addWidget(full_page)
+
+        # ---- Page 1: Compact 2-line Gaming Overlay Mode ----
+        overlay_page = QWidget(self)
+        self._overlay_page = overlay_page
+        self._overlay_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        overlay_layout = QVBoxLayout(overlay_page)
+        overlay_layout.setContentsMargins(6, 0, 6, 0)
+        overlay_layout.setSpacing(2)
+
+        ov_top = QHBoxLayout()
+        ov_top.setContentsMargins(0, 0, 0, 0)
+        ov_top.setSpacing(6)
+
+        self._ov_pulse = ListeningPulseWidget(overlay_page)
+        ov_top.addWidget(self._ov_pulse)
+
+        self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", overlay_page)
+        self._ov_track_label.setObjectName("OverlayTrackMeta")
+        ov_top.addWidget(self._ov_track_label, 1)
+
+        ct_hint = (
+            f"Press {self._clickthrough_hotkey_pretty} or click System Tray icon to toggle off"
+            if self._clickthrough_hotkey_pretty
+            else "Click System Tray icon or tray menu to disable"
+        )
+        self._ov_clickthrough_btn = IconButton(
+            "ghost",
+            f"Click-Through Ghost Mode ({ct_hint})",
+            size=26,
+            icon_size=14,
+            checkable=True,
+            parent=overlay_page,
+        )
+        self._ov_clickthrough_btn.toggled.connect(self.set_click_through)
+        ov_top.addWidget(self._ov_clickthrough_btn)
+
+        self._ov_expand_btn = IconButton(
+            "expand",
+            "Return to full lyrics view",
+            size=26,
+            icon_size=14,
+            parent=overlay_page,
+        )
+        self._ov_expand_btn.clicked.connect(lambda: self.set_overlay_mode(False))
+        ov_top.addWidget(self._ov_expand_btn)
+
+        overlay_layout.addLayout(ov_top)
+
+        self._ov_current_line = QLabel(f"Press {self._hotkey_pretty} to spot a track", overlay_page)
+        self._ov_current_line.setObjectName("OverlayCurrentLine")
+        self._ov_current_line.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        self._ov_current_line.setWordWrap(True)
+        self._ov_current_line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        overlay_layout.addWidget(self._ov_current_line)
+
+        self._ov_next_line = QLabel("", overlay_page)
+        self._ov_next_line.setObjectName("OverlayNextLine")
+        self._ov_next_line.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        self._ov_next_line.setWordWrap(True)
+        self._ov_next_line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self._ov_next_line.setVisible(False)
+        overlay_layout.addWidget(self._ov_next_line)
+
+        self._mode_stack.addWidget(overlay_page)
+        self._mode_stack.setCurrentIndex(0)
+
+        self._icon_buttons = [
+            self._history_btn,
+            self._settings_btn,
+            self._pin_btn,
+            self._overlay_btn,
+            self._min_btn,
+            self._max_btn,
+            self._close_btn,
+            self._more_btn,
+            self._play_pause_btn,
+            self._ov_clickthrough_btn,
+            self._ov_expand_btn,
+        ]
+
+    def _populate_source_menu(self) -> None:
+        self._source_menu.clear()
+
+        sys_act = QAction("System Audio (All Output)", self._source_menu)
+        sys_act.setCheckable(True)
+        sys_act.setChecked(self._source_mode == AudioSourceMode.SYSTEM)
+        sys_act.triggered.connect(lambda: self.set_audio_source(AudioSourceMode.SYSTEM))
+        self._source_menu.addAction(sys_act)
+
+        self._source_menu.addSeparator()
+
+        procs = list_running_audio_processes()
+        if self._target_process and all(p.lower() != self._target_process.lower() for p in procs):
+            procs.insert(0, self._target_process)
+
+        for proc_name in procs[:14]:
+            act = QAction(proc_name, self._source_menu)
+            act.setCheckable(True)
+            act.setChecked(
+                self._source_mode == AudioSourceMode.PROCESS
+                and proc_name.lower() == self._target_process.lower()
+            )
+            act.triggered.connect(lambda _checked, p=proc_name: self._select_process_source(p))
+            self._source_menu.addAction(act)
+
+    def _select_process_source(self, process_name: str) -> None:
+        self._on_target_process_changed(process_name)
+        self.set_audio_source(AudioSourceMode.PROCESS)
+
+    def _show_more_menu(self) -> None:
+        self._more_btn.clear_hover()
+        pos = self._more_btn.mapToGlobal(QPoint(0, self._more_btn.height() + 4))
+        self._more_menu.exec(pos)
+
+    def _setup_notifier(self) -> None:
+        self._notifier = SongNotifier(self)
+        self._notifier.open_lyrics_requested.connect(self.restore_and_focus)
+
+    def _setup_tray(self) -> None:
+        self._idle_icon = create_tray_icon(listening=False)
+        self._listening_icon = create_tray_icon(listening=True)
+
+        self._tray = QSystemTrayIcon(self._idle_icon, self)
+        self._tray.setToolTip(f"{APP_NAME} ({self._hotkey_pretty})")
+        self._tray.activated.connect(self._on_tray_activated)
+
+        # Parent and retain menu/submenu references on self so Python never GCs them
+        self._tray_menu = QMenu(self)
+        self._tray_identify_act = QAction(f"Identify Song ({self._hotkey_pretty})", self)
+        self._tray_identify_act.triggered.connect(self.trigger_identify)
+        self._tray_menu.addAction(self._tray_identify_act)
+
+        self._tray_show_act = QAction("Show / Hide Window", self)
+        self._tray_show_act.triggered.connect(self.toggle_visibility)
+        self._tray_menu.addAction(self._tray_show_act)
+
+        self._tray_history_act = QAction("Song History", self)
+        self._tray_history_act.triggered.connect(lambda: self._open_panel_from_tray(self._VIEW_HISTORY))
+        self._tray_menu.addAction(self._tray_history_act)
+
+        self._tray_theme_act = QAction("Customize Theme", self)
+        self._tray_theme_act.triggered.connect(lambda: self._open_panel_from_tray(self._VIEW_THEME))
+        self._tray_menu.addAction(self._tray_theme_act)
+
+        self._tray_settings_act = QAction("Settings", self)
+        self._tray_settings_act.triggered.connect(lambda: self._open_panel_from_tray(self._VIEW_SETTINGS))
+        self._tray_menu.addAction(self._tray_settings_act)
+
+        self._tray_menu.addSeparator()
+
+        self._tray_autospot_act = QAction("Auto-Spot Mode", self)
+        self._tray_autospot_act.setCheckable(True)
+        self._tray_autospot_act.setChecked(self._settings.auto_spot)
+        self._tray_autospot_act.toggled.connect(self.set_auto_spot)
+        self._tray_menu.addAction(self._tray_autospot_act)
+
+        self._tray_overlay_act = QAction("Overlay Mode (2-Line HUD)", self)
+        self._tray_overlay_act.setCheckable(True)
+        self._tray_overlay_act.toggled.connect(self.set_overlay_mode)
+        self._tray_menu.addAction(self._tray_overlay_act)
+
+        self._tray_pin_act = QAction("Always on Top", self)
+        self._tray_pin_act.setCheckable(True)
+        self._tray_pin_act.toggled.connect(self.set_always_on_top)
+        self._tray_menu.addAction(self._tray_pin_act)
+
+        ct_label = (
+            f"Click-Through (Ghost Mode) ({self._clickthrough_hotkey_pretty})"
+            if self._clickthrough_hotkey_pretty
+            else "Click-Through (Ghost Mode)"
+        )
+        self._tray_clickthrough_act = QAction(ct_label, self)
+        self._tray_clickthrough_act.setCheckable(True)
+        self._tray_clickthrough_act.toggled.connect(self.set_click_through)
+        self._tray_menu.addAction(self._tray_clickthrough_act)
+
+        self._tray_menu.addSeparator()
+
+        self._tray_src_menu = self._tray_menu.addMenu("Audio Source")
+        self._tray_src_group = QActionGroup(self)
+        self._tray_src_group.setExclusive(True)
+
+        self._tray_src_system = QAction("System Audio (WASAPI)", self)
+        self._tray_src_system.setCheckable(True)
+        self._tray_src_system.setChecked(True)
+        self._tray_src_system.triggered.connect(lambda: self.set_audio_source(AudioSourceMode.SYSTEM))
+        self._tray_src_group.addAction(self._tray_src_system)
+        self._tray_src_menu.addAction(self._tray_src_system)
+
+        self._tray_src_process = QAction(f"App ({self._target_process})", self)
+        self._tray_src_process.setCheckable(True)
+        self._tray_src_process.triggered.connect(lambda: self.set_audio_source(AudioSourceMode.PROCESS))
+        self._tray_src_group.addAction(self._tray_src_process)
+        self._tray_src_menu.addAction(self._tray_src_process)
+
+        self._tray_menu.addSeparator()
+
+        self._tray_updates_act = QAction("Check for Updates...", self)
+        self._tray_updates_act.triggered.connect(self._check_updates_from_tray)
+        self._tray_menu.addAction(self._tray_updates_act)
+
+        self._tray_quit_act = QAction(f"Quit {APP_NAME}", self)
+        self._tray_quit_act.triggered.connect(self.quit_application)
+        self._tray_menu.addAction(self._tray_quit_act)
+
+        self._tray.setContextMenu(self._tray_menu)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray.show()
+
+    def _setup_hotkey(self) -> None:
+        self._hotkey_bridge = GlobalHotkeyBridge(
+            hotkey=self._hotkey_str,
+            clickthrough_hotkey=self._clickthrough_hotkey_str,
+            parent=self,
+        )
+        self._hotkey_bridge.triggered.connect(self.trigger_identify)
+        self._hotkey_bridge.clickthrough_toggled.connect(self.toggle_click_through)
+        self._hotkey_bridge.error_occurred.connect(
+            lambda msg: self._set_status("Hotkey unavailable")
+        )
+        self._hotkey_bridge.start()
+
+    def _setup_media_observer(self) -> None:
+        self._media_observer = WindowsMediaObserver(parent=self)
+        self._media_observer.set_enabled(self._settings.auto_media_sync)
+        self._media_observer.playback_playing_changed.connect(self._on_smtc_playback_changed)
+        self._media_observer.media_track_changed.connect(self._on_smtc_track_changed)
+        self._media_observer.media_seeked.connect(self._on_smtc_seeked)
+        self._media_observer.start()
+
+    def _restore_persisted_state(self) -> None:
+        """Restore saved geometry (clamped to current screens), pin state, and audio source."""
+        screens = [
+            (g.x(), g.y(), g.width(), g.height())
+            for s in QApplication.screens()
+            for g in [s.availableGeometry()]
+        ]
+        if self._settings.normal_geometry:
+            x, y, w, h = clamp_rect_to_screens(*self._settings.normal_geometry, screens)
+            self.resize(w, h)
+            self.move(x, y)
+            self._pre_overlay_size = (w, h)
+
+        self.set_audio_source(self._source_mode, persist=False)
+        if self._settings.always_on_top:
+            self.set_always_on_top(True, persist=False)
+
+    def _save_window_geometry(self) -> None:
+        if self._overlay_mode:
+            self._settings.overlay_position = [self.x(), self.y()]
+        elif not self.isMaximized():
+            self._settings.normal_geometry = [self.x(), self.y(), self.width(), self.height()]
+        self._settings_store.save(self._settings)
+
+    # ------------------------------------------------------------------
+    # Painting & Window Dragging
+    # ------------------------------------------------------------------
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        is_max = self.isMaximized()
+        rect = (
+            QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+            if is_max
+            else QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        )
+        radius = 0.0 if is_max else (18.0 if self._overlay_mode else 22.0)
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(path)
+
+        # Base dark translucent glass backdrop tinted by active theme & opacity
+        opacity_ratio = self._theme_config.background_opacity / 100.0
+        base_r, base_g, base_b = self._theme_config.preset_obj.base_rgb
+        base_alpha = int(round((225 if self._overlay_mode else 255) * opacity_ratio))
+        painter.fillPath(path, QColor(base_r, base_g, base_b, max(120, min(255, base_alpha))))
+
+        # Dynamic ambient cover-art (or theme preset) gradient overlay
+        lin = QLinearGradient(0, 0, self.width(), self.height())
+        c1 = QColor(self._ambient_c1)
+        c1.setAlpha(int(round((165 if self._overlay_mode else 195) * opacity_ratio)))
+        c2 = QColor(self._ambient_c2)
+        c2.setAlpha(int(round((135 if self._overlay_mode else 170) * opacity_ratio)))
+        lin.setColorAt(0.0, c1)
+        lin.setColorAt(0.55, QColor(base_r, base_g, base_b, int(round(145 * opacity_ratio))))
+        lin.setColorAt(1.0, c2)
+        painter.fillPath(path, QBrush(lin))
+
+        # Subtle top-left radial glow for depth
+        rad = QRadialGradient(self.width() * 0.22, self.height() * 0.14, max(self.width(), self.height()) * 0.65)
+        glow = QColor(self._ambient_c1)
+        glow.setAlpha(int(round(95 * opacity_ratio)))
+        rad.setColorAt(0.0, glow)
+        rad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillPath(path, QBrush(rad))
+
+        # Crisp translucent rim border (omit when maximized so edges sit flush)
+        if not is_max:
+            painter.setClipping(False)
+            ar, ag, ab = hex_to_rgb(self._theme_config.accent_color)
+            border_color = QColor(ar, ag, ab, 105) if self._click_through else QColor(255, 255, 255, 30)
+            painter.setPen(QPen(border_color, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect, radius, radius)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_win32_styles()
+        self._update_maximized_margins()
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.WindowStateChange:
+            if hasattr(self, "_max_btn"):
+                self._max_btn.set_icon_name("restore" if self.isMaximized() else "maximize")
+            self._update_maximized_margins()
+            self.update()
+        elif event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
+            self._clear_all_stale_hovers()
+        super().changeEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._clear_all_stale_hovers()
+        super().leaveEvent(event)
+
+    def _clear_all_stale_hovers(self, except_widget: Optional[QWidget] = None) -> None:
+        """Ensure no button retains a stuck hover highlight when transitioning to non-client areas."""
+        for btn in self._icon_buttons:
+            if btn is not except_widget:
+                btn.clear_hover()
+
+        prev = self._hovered_client_widget
+        if prev is not None and prev is not except_widget:
+            try:
+                prev.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+                QApplication.sendEvent(prev, QEvent(QEvent.Type.Leave))
+                prev.update()
+            except RuntimeError:
+                pass
+            self._hovered_client_widget = None
+
+    def _update_maximized_margins(self) -> None:
+        """Keep maximized UI inside the monitor work area without shrinking WM_NCCALCSIZE."""
+        if not hasattr(self, "_outer_layout"):
+            return
+        if self.isMaximized() and sys.platform == "win32":
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            fx, fy = get_maximized_frame_padding_px(int(self.winId()))
+            pad_x = int(round(fx / dpr))
+            pad_y = int(round(fy / dpr))
+            self._outer_layout.setContentsMargins(16 + pad_x, 12 + pad_y, 16 + pad_x, 16 + pad_y)
+        else:
+            self._outer_layout.setContentsMargins(16, 12, 16, 16)
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform != "win32":
+            return super().nativeEvent(eventType, message)
+
+        try:
+            if bytes(eventType) != b"windows_generic_MSG":
+                return super().nativeEvent(eventType, message)
+
+            msg = wintypes.MSG.from_address(int(message))
+            msg_id = int(msg.message)
+            hwnd = int(msg.hWnd) if msg.hWnd else int(self.winId())
+
+            if msg_id == WM_GETMINMAXINFO:
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                min_w = int(round(self.minimumWidth() * dpr))
+                min_h = int(round(self.minimumHeight() * dpr))
+                if handle_get_minmax_info(hwnd, int(msg.lParam), min_w, min_h):
+                    return True, 0
+
+            if msg_id == WM_NCCALCSIZE:
+                # Always keep clientRect == winRect so WA_TranslucentBackground
+                # (WS_EX_LAYERED / UpdateLayeredWindow) expands cleanly when maximized.
+                return True, 0
+
+            if msg_id == WM_SETCURSOR:
+                hit_test = ctypes.c_short(int(msg.lParam) & 0xFFFF).value
+                if hit_test in (HTCAPTION, HTMAXBUTTON):
+                    set_win32_cursor(IDC_ARROW)
+                    return True, 1
+                if hit_test == HTCLIENT:
+                    local_pt = self.mapFromGlobal(self.cursor().pos())
+                    child = self.childAt(local_pt)
+                    shape = child.cursor().shape() if child is not None else Qt.CursorShape.ArrowCursor
+                    if shape == Qt.CursorShape.PointingHandCursor:
+                        set_win32_cursor(IDC_HAND)
+                        return True, 1
+                    if shape == Qt.CursorShape.IBeamCursor:
+                        set_win32_cursor(IDC_IBEAM)
+                        return True, 1
+                    if shape == Qt.CursorShape.ArrowCursor:
+                        set_win32_cursor(IDC_ARROW)
+                        return True, 1
+                return super().nativeEvent(eventType, message)
+
+            if msg_id in (WM_NCMOUSELEAVE, WM_MOUSELEAVE):
+                self._max_btn_pressed = False
+                self._clear_all_stale_hovers()
+                return super().nativeEvent(eventType, message)
+
+            if msg_id == WM_NCMOUSEMOVE:
+                track_nc_mouse_leave(hwnd)
+                if int(msg.wParam) != HTMAXBUTTON:
+                    self._clear_all_stale_hovers()
+                return super().nativeEvent(eventType, message)
+
+            if msg_id == WM_NCLBUTTONDOWN and int(msg.wParam) == HTMAXBUTTON:
+                # Suppress legacy Win32 maximize button rendering; handle click on mouse-up
+                self._max_btn_pressed = True
+                return True, 0
+
+            if msg_id == WM_NCLBUTTONUP and int(msg.wParam) == HTMAXBUTTON:
+                if self._max_btn_pressed:
+                    self._max_btn_pressed = False
+                    self._max_btn.clear_hover()
+                    self.toggle_maximize()
+                return True, 0
+
+            if msg_id == WM_NCHITTEST:
+                if self._click_through:
+                    self._clear_all_stale_hovers()
+                    return True, HTTRANSPARENT
+
+                # Overlay mode stays compact and freely draggable via Qt mouse events (no Snap/resize)
+                if self._overlay_mode:
+                    return super().nativeEvent(eventType, message)
+
+                rect = get_window_rect(hwnd)
+                if rect is None:
+                    return super().nativeEvent(eventType, message)
+
+                left, top, right, bottom = rect
+                x, y = extract_signed_lparam_xy(int(msg.lParam))
+                dpr = float(self.devicePixelRatioF() or 1.0)
+
+                # Convert physical screen coordinates into local logical Qt coordinates first
+                local_pos = QPoint(int((x - left) / dpr), int((y - top) / dpr))
+
+                # 1. Maximize button hit-test for Windows 11 Snap Layouts flyout
+                if self._max_btn.isVisible():
+                    max_top_left = self._max_btn.mapTo(self, QPoint(0, 0))
+                    max_rect = QRect(max_top_left, self._max_btn.size())
+                    if max_rect.contains(local_pos):
+                        self._clear_all_stale_hovers(except_widget=self._max_btn)
+                        self._max_btn.set_hovered(True)
+                        track_nc_mouse_leave(hwnd)
+                        return True, HTMAXBUTTON
+
+                # 2. Interactive controls ALWAYS take priority over resize borders & caption
+                #    so clicking Pause, Close, Spot, etc. NEVER shows the resize cursor.
+                child = self.childAt(local_pos)
+                if _is_interactive_widget(child, self):
+                    if self._hovered_client_widget is not child:
+                        self._clear_all_stale_hovers(except_widget=child)
+                        self._hovered_client_widget = child
+                    self._max_btn.clear_hover()
+                    return super().nativeEvent(eventType, message)
+
+                # Cursor is NOT over an interactive widget -> immediately clear any stuck button hover
+                self._clear_all_stale_hovers()
+
+                # 3. Slim outer edge & corner resizing (disabled while maximized)
+                if not self.isMaximized():
+                    border_px = max(5, int(round(DEFAULT_RESIZE_BORDER_DIP * dpr)))
+                    resize_hit = compute_resize_hittest(x, y, left, top, right, bottom, border_px)
+                    if resize_hit is not None:
+                        track_nc_mouse_leave(hwnd)
+                        return True, resize_hit
+
+                # 4. Draggable title bar & top header area -> native HTCAPTION (Windows Snap)
+                if self._is_in_caption_region(local_pos):
+                    track_nc_mouse_leave(hwnd)
+                    return True, HTCAPTION
+
+        except Exception as exc:
+            logger.debug("nativeEvent handling skipped: %s", exc)
+
+        return super().nativeEvent(eventType, message)
+
+    def _is_in_caption_region(self, local_pos: QPoint) -> bool:
+        """Return True if ``local_pos`` lies in the draggable title bar / header area."""
+        if self._title_bar.isVisible():
+            tb_origin = self._title_bar.mapTo(self, QPoint(0, 0))
+            tb_rect = QRect(tb_origin, self._title_bar.size())
+            # Include top padding margin above the title bar as draggable caption
+            expanded_tb = QRect(0, 0, self.width(), tb_rect.bottom() + 6)
+            if expanded_tb.contains(local_pos):
+                return True
+
+        # Allow dragging from non-interactive gaps above the content stack
+        content_origin = self._content_stack.mapTo(self, QPoint(0, 0))
+        if local_pos.y() < content_origin.y():
+            return True
+
+        return False
+
+    def toggle_maximize(self) -> None:
+        if self._overlay_mode:
+            return
+        want_max = not self.isMaximized()
+        if sys.platform == "win32" and show_window_maximize_toggle(int(self.winId()), want_max):
+            return
+        if want_max:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and not self.isMaximized():
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Space:
+            focused = QApplication.focusWidget()
+            if not isinstance(focused, (QLineEdit, QPlainTextEdit)):
+                if self._current_track is not None:
+                    self.toggle_pause_sync()
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        was_dragging = self._drag_offset is not None
+        self._drag_offset = None
+        if was_dragging:
+            self._save_window_geometry()
+        super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._quitting:
+            self._shutdown_resources()
+            event.accept()
+        else:
+            # Minimize to tray instead of killing the background listener
+            event.ignore()
+            self.minimize_to_tray()
+
+    # ------------------------------------------------------------------
+    # Window Mode Toggles (Pin, Overlay, Click-Through, Tray)
+    # ------------------------------------------------------------------
+
+    def set_always_on_top(self, enabled: bool, persist: bool = True) -> None:
+        enabled = bool(enabled)
+        if enabled == self._always_on_top:
+            return
+        self._always_on_top = enabled
+
+        self._pin_btn.blockSignals(True)
+        self._pin_btn.setChecked(enabled)
+        self._pin_btn.blockSignals(False)
+
+        self._tray_pin_act.blockSignals(True)
+        self._tray_pin_act.setChecked(enabled)
+        self._tray_pin_act.blockSignals(False)
+
+        if persist and not self._overlay_mode:
+            self._settings.always_on_top = enabled
+            self._settings_store.save(self._settings)
+
+        self._apply_window_flags()
+
+    def set_overlay_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._overlay_mode:
+            return
+        self._overlay_mode = enabled
+
+        self._overlay_btn.blockSignals(True)
+        self._overlay_btn.setChecked(enabled)
+        self._overlay_btn.blockSignals(False)
+
+        self._tray_overlay_act.blockSignals(True)
+        self._tray_overlay_act.setChecked(enabled)
+        self._tray_overlay_act.blockSignals(False)
+
+        if enabled:
+            if self.isMaximized():
+                self.showNormal()
+            self._pre_overlay_size = (self.width(), self.height())
+            self._pre_overlay_pos = self.pos()
+            self._pre_overlay_pin = self._always_on_top
+            self._settings.normal_geometry = [self.x(), self.y(), self.width(), self.height()]
+            self._settings_store.save(self._settings)
+
+            self._full_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            self._overlay_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            self._mode_stack.setCurrentIndex(1)
+            self._mode_stack.updateGeometry()
+
+            self.setFixedWidth(520)
+            self.setMinimumHeight(98)
+            self.setMaximumHeight(168)
+
+            # Sync current active/next lyric immediately so overlay is never stale
+            if self._lyrics_widget.has_synced_lyrics:
+                cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+                self._on_overlay_lines_changed(cur_line, nxt_line)
+                if self._current_track is not None and not self._is_paused and not self._sync_timer.isActive():
+                    self._sync_timer.start()
+            else:
+                self._fit_overlay_height()
+
+            if self._settings.overlay_position:
+                screens = [
+                    (g.x(), g.y(), g.width(), g.height())
+                    for s in QApplication.screens()
+                    for g in [s.availableGeometry()]
+                ]
+                ox, oy, _, _ = clamp_rect_to_screens(
+                    self._settings.overlay_position[0],
+                    self._settings.overlay_position[1],
+                    self.width(),
+                    self.height(),
+                    screens,
+                )
+                self.move(ox, oy)
+
+            if not self._always_on_top:
+                self.set_always_on_top(True, persist=False)
+            self._sync_win32_styles()
+        else:
+            self._settings.overlay_position = [self.x(), self.y()]
+            self._settings_store.save(self._settings)
+            if self._click_through:
+                self.set_click_through(False)
+            self._overlay_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            self._full_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            self.setMinimumSize(420, 440)
+            self.setMaximumSize(16777215, 16777215)
+            self._mode_stack.setCurrentIndex(0)
+            self._mode_stack.updateGeometry()
+            self.resize(*self._pre_overlay_size)
+            if self._pre_overlay_pos is not None:
+                self.move(self._pre_overlay_pos)
+            if not self._pre_overlay_pin and self._always_on_top:
+                self.set_always_on_top(False, persist=False)
+            self._sync_win32_styles()
+            self._lyrics_widget.force_recenter()
+
+        self.update()
+
+    def toggle_click_through(self) -> None:
+        """Toggle Click-Through mode on/off (bound to global hotkey)."""
+        self.set_click_through(not self._click_through)
+
+    def set_click_through(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._click_through:
+            return
+        self._click_through = enabled
+
+        self._ov_clickthrough_btn.blockSignals(True)
+        self._ov_clickthrough_btn.setChecked(enabled)
+        self._ov_clickthrough_btn.blockSignals(False)
+
+        self._tray_clickthrough_act.blockSignals(True)
+        self._tray_clickthrough_act.setChecked(enabled)
+        self._tray_clickthrough_act.blockSignals(False)
+
+        if enabled and not self._always_on_top:
+            self.set_always_on_top(True)
+
+        self._apply_window_flags()
+        if enabled:
+            hint = f" ({self._clickthrough_hotkey_pretty} to disable)" if self._clickthrough_hotkey_pretty else ""
+            self._set_status(f"Click-Through ON{hint}")
+        else:
+            self._set_status("Click-Through OFF")
+        self.update()
+
+    @staticmethod
+    def _ensure_app_ico() -> Optional[str]:
+        try:
+            ico = generate_app_icon()
+            return str(ico) if ico.exists() else None
+        except Exception:
+            return None
+
+    def _sync_win32_styles(self) -> None:
+        """Apply native Win32 Snap/resize, topmost, taskbar icon, and click-through styles."""
+        hwnd = int(self.winId())
+        apply_frameless_snap_style(hwnd, enable_snap_and_resize=not self._overlay_mode)
+        set_topmost_style(hwnd, self._always_on_top)
+        set_click_through_style(hwnd, self._click_through)
+        if self._app_ico_path:
+            destroy_hicons(self._win32_hicons)
+            self._win32_hicons = apply_window_ico(hwnd, self._app_ico_path)
+
+    def _apply_window_flags(self) -> None:
+        if sys.platform == "win32" and self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            # Update topmost & click-through in-place via Win32 without recreating the HWND
+            # (prevents DWM translucent backing-store stalls and flicker when toggling Overlay/Pin).
+            self._sync_win32_styles()
+            self._update_maximized_margins()
+            self.update()
+            return
+
+        was_visible = self.isVisible()
+        was_maximized = self.isMaximized()
+        pos = self.pos()
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowSystemMenuHint
+        )
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        if self._click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        self.setWindowFlags(flags)
+        if not was_maximized:
+            self.move(pos)
+        if was_visible:
+            if was_maximized:
+                self.showMaximized()
+            else:
+                self.show()
+        self._sync_win32_styles()
+        self._update_maximized_margins()
+
+    def set_audio_source(self, mode: AudioSourceMode, persist: bool = True) -> None:
+        if mode == AudioSourceMode.DISCORD:
+            mode = AudioSourceMode.PROCESS
+        self._source_mode = mode
+        is_proc = mode == AudioSourceMode.PROCESS
+
+        label = self._target_process if is_proc else "System"
+        short_label = label[:-4] if label.lower().endswith(".exe") else label
+        self._source_pill_btn.setText(f"{short_label}  ▾")
+        self._tray_src_system.setChecked(not is_proc)
+        self._tray_src_process.setChecked(is_proc)
+
+        if persist:
+            self._settings.audio_source = "process" if is_proc else "system"
+            self._settings_store.save(self._settings)
+
+        if is_proc and not self._proctap_ok:
+            self._set_status("proc-tap unavailable (will use System)")
+        else:
+            self._set_status(f"Source: {label}" if is_proc else "Source: System Audio")
+
+    def _on_target_process_changed(self, process_name: str) -> None:
+        cleaned = (process_name or "").strip()
+        if not cleaned:
+            return
+        self._target_process = cleaned
+        self._tray_src_process.setText(f"App ({cleaned})")
+        self._settings.target_process = cleaned
+        self._settings_store.save(self._settings)
+        if self._source_mode == AudioSourceMode.PROCESS:
+            short_label = cleaned[:-4] if cleaned.lower().endswith(".exe") else cleaned
+            self._source_pill_btn.setText(f"{short_label}  ▾")
+            self._set_status(f"Source: {cleaned}")
+
+    def set_auto_spot(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._settings.auto_spot = enabled
+        self._settings_store.save(self._settings)
+        self._tray_autospot_act.blockSignals(True)
+        self._tray_autospot_act.setChecked(enabled)
+        self._tray_autospot_act.blockSignals(False)
+        self._settings_panel.set_settings(self._settings)
+        self._set_status("Auto-Spot ON" if enabled else "Auto-Spot OFF")
+
+    def apply_settings(self, settings: AppSettings) -> None:
+        self._settings = settings.normalized()
+        self._capture_duration = self._settings.capture_duration
+        self._settings_store.save(self._settings)
+        self._tray_autospot_act.blockSignals(True)
+        self._tray_autospot_act.setChecked(self._settings.auto_spot)
+        self._tray_autospot_act.blockSignals(False)
+        if hasattr(self, "_media_observer") and self._media_observer is not None:
+            self._media_observer.set_enabled(self._settings.auto_media_sync)
+
+    def rebind_hotkeys(self, identify_hotkey: str, clickthrough_hotkey: str) -> None:
+        self._hotkey_str = identify_hotkey
+        self._hotkey_pretty = GlobalHotkeyBridge.human_readable(identify_hotkey)
+        self._clickthrough_hotkey_str = (clickthrough_hotkey or "").strip() or None
+        self._clickthrough_hotkey_pretty = GlobalHotkeyBridge.human_readable(
+            self._clickthrough_hotkey_str
+        )
+
+        self._identify_btn.setToolTip(f"Identify playing audio ({self._hotkey_pretty})")
+        if self._current_track is None:
+            self._track_artist_label.setText(f"Press {self._hotkey_pretty} or click Spot")
+        self._tray.setToolTip(f"{APP_NAME} ({self._hotkey_pretty})")
+        self._tray_identify_act.setText(f"Identify Song ({self._hotkey_pretty})")
+        ct_label = (
+            f"Click-Through (Ghost Mode) ({self._clickthrough_hotkey_pretty})"
+            if self._clickthrough_hotkey_pretty
+            else "Click-Through (Ghost Mode)"
+        )
+        self._tray_clickthrough_act.setText(ct_label)
+        ct_hint = (
+            f"Press {self._clickthrough_hotkey_pretty} or click System Tray icon to toggle off"
+            if self._clickthrough_hotkey_pretty
+            else "Click System Tray icon or tray menu to disable"
+        )
+        self._ov_clickthrough_btn.setToolTip(f"Click-Through Ghost Mode ({ct_hint})")
+
+        if self._hotkey_bridge is not None:
+            self._hotkey_bridge.stop()
+        self._setup_hotkey()
+        self._set_status(f"Hotkeys updated ({self._hotkey_pretty})")
+
+    def minimize_to_tray(self) -> None:
+        self.hide()
+
+    def restore_and_focus(self) -> None:
+        if self._click_through:
+            # Always restore interactivity when focusing from toast or tray
+            self.set_click_through(False)
+        if self.isMaximized():
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._lyrics_widget.force_recenter()
+
+    def toggle_visibility(self) -> None:
+        if self._click_through:
+            self.restore_and_focus()
+            return
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.restore_and_focus()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self._click_through:
+                self.restore_and_focus()
+                self._set_status("Click-Through disabled")
+                return
+            self.toggle_visibility()
+
+    def quit_application(self) -> None:
+        self._quitting = True
+        self._shutdown_resources()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _shutdown_resources(self) -> None:
+        self._save_window_geometry()
+        self._sync_timer.stop()
+        self._color_anim_timer.stop()
+        if hasattr(self, "_media_observer") and self._media_observer is not None:
+            self._media_observer.stop()
+        if self._hotkey_bridge is not None:
+            self._hotkey_bridge.stop()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(1500)
+        if self._history_worker is not None and self._history_worker.isRunning():
+            self._history_worker.wait(1500)
+        if hasattr(self, "_lyrics_picker_panel"):
+            self._lyrics_picker_panel.shutdown()
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.shutdown()
+        if self._tray is not None:
+            self._tray.hide()
+        destroy_hicons(self._win32_hicons)
+        self._win32_hicons = (0, 0)
+
+    # ------------------------------------------------------------------
+    # View Switching, Song History, Settings & Theme Customization
+    # ------------------------------------------------------------------
+
+    def set_active_view(self, view_index: int) -> None:
+        valid = (
+            self._VIEW_LYRICS,
+            self._VIEW_HISTORY,
+            self._VIEW_THEME,
+            self._VIEW_SETTINGS,
+            self._VIEW_LYRICS_PICKER,
+        )
+        if view_index not in valid:
+            view_index = self._VIEW_LYRICS
+        self._content_stack.setCurrentIndex(view_index)
+        self._history_btn.setChecked(view_index == self._VIEW_HISTORY)
+        self._settings_btn.setChecked(view_index in (self._VIEW_SETTINGS, self._VIEW_THEME))
+        if view_index == self._VIEW_HISTORY:
+            self._refresh_history_panel()
+        elif view_index == self._VIEW_LYRICS:
+            self._lyrics_widget.force_recenter()
+
+    def open_lyrics_picker(self) -> None:
+        query = self._current_track.display_name if self._current_track else ""
+        self.set_active_view(self._VIEW_LYRICS_PICKER)
+        self._lyrics_picker_panel.open_for_query(query)
+
+    def _on_lyrics_candidate_selected(self, candidate: LyricsCandidate) -> None:
+        # Check if user searched for a brand-new song (or no track is currently loaded)
+        same_track = (
+            self._current_track is not None
+            and self._current_track.title.strip().lower() == candidate.title.strip().lower()
+            and self._current_track.artist.strip().lower() == candidate.artist.strip().lower()
+        )
+        if not same_track:
+            track = TrackInfo(
+                title=candidate.title,
+                artist=candidate.artist,
+                album=candidate.album,
+                duration_sec=candidate.duration_sec,
+                provider="Manual",
+            )
+            self._current_track = track
+            self._capture_started_at = time.monotonic()
+            self._user_nudge_sec = 0.0
+            self._is_paused = False
+            self._update_pause_button()
+            self._update_track_header(track)
+            self._update_offset_badge()
+            self._set_sync_controls_enabled(True)
+            self._timer_label.setText("0:00")
+            self._cover_label.setPixmap(QPixmap())
+            self._cover_label.setText("♪")
+
+            # Fetch cover art for the manually selected song in the background
+            if self._history_worker is not None and self._history_worker.isRunning():
+                self._history_worker.wait(500)
+            art_worker = HistoryLyricsWorker(track, fetch_lyrics=False, parent=self)
+            art_worker.cover_art_loaded.connect(self._on_cover_art_loaded)
+            art_worker.finished.connect(lambda: setattr(self, "_history_worker", None))
+            self._history_worker = art_worker
+            art_worker.start()
+
+            if candidate.result.is_synced and not self._sync_timer.isActive():
+                self._sync_timer.start()
+        elif candidate.duration_sec:
+            self._current_track.duration_sec = candidate.duration_sec
+
+        self._lyrics_widget.set_lyrics(candidate.result)
+        self._act_copy_lyrics.setEnabled(candidate.result.has_lyrics)
+        self.set_active_view(self._VIEW_LYRICS)
+        if same_track:
+            self._set_status(f"Switched lyrics ({candidate.title})")
+        elif candidate.result.is_synced:
+            self._set_status("Loaded — click the current line to sync")
+        else:
+            self._set_status(f"Loaded plain lyrics ({candidate.title})")
+        self._on_sync_tick()
+
+    def _open_panel_from_tray(self, view_index: int) -> None:
+        if self._overlay_mode:
+            self.set_overlay_mode(False)
+        self.restore_and_focus()
+        self.set_active_view(view_index)
+
+    def _check_updates_from_tray(self) -> None:
+        self._open_panel_from_tray(self._VIEW_SETTINGS)
+        self._settings_panel.trigger_update_check()
+
+    def relaunch_application(self) -> None:
+        """Restart LyricsLarper cleanly after an in-app update finishes."""
+        import subprocess
+
+        exe_path, pyw_script = get_launcher_paths()
+        cmd = [str(exe_path), str(pyw_script)] if pyw_script is not None else [str(exe_path)]
+        work_dir = str(pyw_script.parent if pyw_script is not None else exe_path.parent)
+        self._quitting = True
+        self._shutdown_resources()
+        try:
+            creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            subprocess.Popen(cmd, cwd=work_dir, creationflags=creation_flags)
+        except Exception as exc:
+            logger.warning("Failed to relaunch after update: %s", exc)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _refresh_history_panel(self) -> None:
+        entries = self._history_store.load()
+        if (
+            not entries
+            and self._demo_mode
+            and not self._demo_history_dismissed
+            and self._current_track is not None
+        ):
+            entries = [
+                HistoryEntry(
+                    title=self._current_track.title,
+                    artist=self._current_track.artist,
+                    album=self._current_track.album,
+                    cover_art_url=self._current_track.cover_art_url,
+                    share_url=self._current_track.share_url,
+                    identified_at="",
+                    source="demo",
+                )
+            ]
+        self._history_panel.set_entries(entries)
+
+    def _on_history_entry_open_lyrics(self, entry: HistoryEntry) -> None:
+        track = entry.to_track_info()
+        self._current_track = track
+        self._capture_started_at = time.monotonic()
+        self._user_nudge_sec = 0.0
+        self._sync_timer.stop()
+
+        self._update_track_header(track)
+        self._update_offset_badge()
+        self._set_sync_controls_enabled(True)
+        self._timer_label.setText("0:00")
+        self._lyrics_widget.show_message("Fetching lyrics...", track.display_name)
+        self.set_active_view(self._VIEW_LYRICS)
+        self._set_status("Loading lyrics from history...")
+
+        if self._history_worker is not None and self._history_worker.isRunning():
+            self._history_worker.wait(500)
+
+        worker = HistoryLyricsWorker(track, parent=self)
+        worker.cover_art_loaded.connect(self._on_cover_art_loaded)
+        worker.lyrics_loaded.connect(self._on_history_lyrics_loaded)
+        worker.finished.connect(lambda: setattr(self, "_history_worker", None))
+        self._history_worker = worker
+        worker.start()
+
+    def _on_history_lyrics_loaded(self, result: LyricsResult) -> None:
+        self._lyrics_widget.set_lyrics(result)
+        self._act_copy_lyrics.setEnabled(result.has_lyrics)
+        if result.is_synced:
+            self._set_status("Loaded from history (click a line to sync)")
+        elif result.has_lyrics:
+            self._set_status("Loaded plain lyrics from history")
+        else:
+            self._set_status("No lyrics found for this track")
+
+    def _on_history_delete(self, index: int) -> None:
+        if self._demo_mode and not self._history_store.load():
+            self._demo_history_dismissed = True
+            self._history_panel.set_entries([])
+            self._set_status("Removed from history")
+            return
+        entries = self._history_store.remove_at(index)
+        self._history_panel.set_entries(entries)
+        self._set_status("Removed from history")
+
+    def _on_history_clear(self) -> None:
+        self._demo_history_dismissed = True
+        self._history_store.clear()
+        self._history_panel.set_entries([])
+        self._set_status("Song history cleared")
+
+    def apply_theme(self, config: ThemeConfig, persist: bool = True) -> None:
+        """Apply theme preset, accent color, opacity, cover tint, and lyric font size live."""
+        cfg = config.normalized()
+        self._theme_config = cfg
+        if persist:
+            self._theme_store.save(cfg)
+
+        self.setStyleSheet(self._base_qss + "\n" + build_dynamic_theme_qss(cfg))
+        self._pulse.set_accent_color(cfg.accent_color)
+        self._ov_pulse.set_accent_color(cfg.accent_color)
+        for btn in self._icon_buttons:
+            btn.set_accent_color(cfg.accent_color)
+        self._lyrics_widget.set_theme_style(cfg.accent_color, cfg.lyric_font_size)
+        self._theme_panel.set_config(cfg)
+
+        if cfg.dynamic_cover_tint and self._last_cover_colors is not None:
+            c1, c2 = self._last_cover_colors
+        else:
+            preset = cfg.preset_obj
+            c1 = QColor(*preset.primary_rgb)
+            c2 = QColor(*preset.secondary_rgb)
+        self._animate_ambient_to(c1, c2)
+        if self._overlay_mode:
+            self._fit_overlay_height()
+        self.update()
+
+    # ------------------------------------------------------------------
+    # Identification Pipeline & Demo Mode
+    # ------------------------------------------------------------------
+
+    def trigger_identify(self) -> None:
+        """Start a non-overlapping background audio capture & identification."""
+        if not self._identify_lock.acquire(blocking=False):
+            logger.debug("Identify request ignored: another identification is already running.")
+            return
+
+        self._set_listening_visuals(True)
+        self._set_status("Starting capture...")
+
+        worker = IdentifyWorker(
+            source=self._source_mode,
+            duration_sec=self._capture_duration,
+            process_name=self._target_process,
+            recognition_config=RecognitionConfig.from_settings(self._settings),
+            parent=self,
+        )
+        worker.stage_changed.connect(self._set_status)
+        worker.level_changed.connect(self._level_bar.set_level)
+        worker.download_progress.connect(self._on_model_download_progress)
+        worker.track_identified.connect(self._on_track_identified)
+        worker.cover_art_loaded.connect(self._on_cover_art_loaded)
+        worker.toast_ready.connect(self._on_toast_ready)
+        worker.lyrics_loaded.connect(self._on_lyrics_loaded)
+        worker.failed.connect(self._on_identify_failed)
+        worker.finished.connect(self._on_worker_finished)
+
+        self._worker = worker
+        worker.start()
+
+    def cancel_identify(self) -> None:
+        """Abort an in-progress audio capture cleanly."""
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._set_status("Capture cancelled")
+
+    def _on_track_identified(
+        self,
+        track: TrackInfo,
+        capture_started_at: float,
+        status_note: str,
+        source_used: str = "system",
+    ) -> None:
+        self._current_track = track
+        self._capture_started_at = capture_started_at
+        self._user_nudge_sec = 0.0
+        self._is_paused = False
+        self._update_pause_button()
+
+        # Persist to song identification history log
+        self._history_store.add(track, source=source_used)
+        if self._content_stack.currentIndex() == self._VIEW_HISTORY:
+            self._refresh_history_panel()
+
+        self._update_track_header(track)
+        self._update_offset_badge()
+        self._set_sync_controls_enabled(True)
+        self._lyrics_widget.show_message("Fetching lyrics...", track.display_name)
+        self.set_active_view(self._VIEW_LYRICS)
+
+        if status_note:
+            self._set_status(status_note)
+        elif track.provider:
+            self._set_status(f"Found via {track.provider} — loading lyrics...")
+        else:
+            self._set_status("Track found — loading lyrics...")
+
+        if not self._sync_timer.isActive():
+            self._sync_timer.start()
+
+    def _on_toast_ready(self, track: TrackInfo, art_bytes: bytes) -> None:
+        # Show silent Windows toast with cover art thumbnail if minimized or hidden to tray
+        if not self.isVisible() or self.isMinimized():
+            self._notifier.notify_track(
+                track,
+                tray_icon=self._tray,
+                cover_art_bytes=art_bytes or None,
+            )
+
+    def _on_cover_art_loaded(self, image_bytes: bytes) -> None:
+        pix = create_rounded_pixmap(image_bytes, size=56, radius=14)
+        if pix is not None:
+            self._cover_label.setPixmap(pix)
+            self._cover_label.setText("")
+
+        c1, c2 = extract_ambient_colors(image_bytes)
+        self._last_cover_colors = (c1, c2)
+        if self._theme_config.dynamic_cover_tint:
+            self._animate_ambient_to(c1, c2)
+
+    def _on_lyrics_loaded(self, result: LyricsResult) -> None:
+        self._lyrics_widget.set_lyrics(result)
+        self._act_copy_lyrics.setEnabled(result.has_lyrics)
+        provider = (self._current_track.provider or "").strip() if self._current_track else ""
+        suffix = f" • {provider}" if provider else ""
+        if result.is_synced:
+            src = f"Synced • {result.source}{suffix}" if result.source else f"Synced{suffix}"
+            self._set_status(src)
+            self._on_sync_tick()
+        elif result.instrumental:
+            self._set_status(f"Instrumental{suffix}")
+        elif result.has_lyrics:
+            src = f"Plain • {result.source}{suffix}" if result.source else f"Plain{suffix}"
+            self._set_status(src)
+        else:
+            self._set_status(f"No lyrics{suffix}")
+
+    def _on_identify_failed(self, title: str, detail: str) -> None:
+        self._set_status(title)
+        if self._current_track is None:
+            is_no_match = "identify" in title.lower() or "rate" in title.lower()
+            self._lyrics_widget.show_message(
+                title,
+                detail,
+                show_search=is_no_match,
+            )
+
+    def _on_worker_finished(self) -> None:
+        self._dl_progress_box.setVisible(False)
+        self._set_listening_visuals(False)
+        self._worker = None
+        if self._identify_lock.locked():
+            self._identify_lock.release()
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.set_settings(self._settings)
+
+    def _on_model_download_progress(self, frac: float, dl_mb: float, tot_mb: float) -> None:
+        if frac < 0.0:
+            self._dl_progress_box.setVisible(False)
+            return
+        pct = int(round(max(0.0, min(1.0, frac)) * 100))
+        self._level_bar.setVisible(False)
+        self._dl_progress_box.setVisible(True)
+        self._dl_progress_bar.setValue(pct)
+        model_name = self._settings.vocal_model_size
+        if tot_mb > 0 and dl_mb > 0:
+            self._dl_progress_lbl.setText(
+                f"Downloading Vocal AI ({model_name})... {pct}% ({dl_mb:.0f} / {tot_mb:.0f} MB)"
+            )
+        else:
+            self._dl_progress_lbl.setText(f"Downloading Vocal AI ({model_name})... {pct}%")
+
+    def load_demo_track(self) -> None:
+        """Load the built-in offline demo track, cover art, and timed lyrics."""
+        track, lyrics, cover_bytes = build_demo_track()
+        self._current_track = track
+        self._capture_started_at = time.monotonic()
+        self._user_nudge_sec = 0.0
+        self._is_paused = False
+        self._update_pause_button()
+
+        self._update_track_header(track)
+        self._on_cover_art_loaded(cover_bytes)
+        self._lyrics_widget.set_lyrics(lyrics)
+        self._act_copy_lyrics.setEnabled(lyrics.has_lyrics)
+        self._update_offset_badge()
+        self._set_sync_controls_enabled(True)
+        self._set_status("Demo preview")
+
+        if not self._sync_timer.isActive():
+            self._sync_timer.start()
+        self._on_sync_tick()
+
+    # ------------------------------------------------------------------
+    # Sync Clock, Play/Pause, SMTC, Auto-Spot, Nudges & Actions
+    # ------------------------------------------------------------------
+
+    def _current_playback_time(self) -> float:
+        if self._current_track is None:
+            return 0.0
+        if self._is_paused:
+            return self._paused_at_time
+        return compute_playback_time(
+            match_offset=self._current_track.match_offset,
+            capture_started_at=self._capture_started_at,
+            now=time.monotonic(),
+            user_nudge_sec=self._user_nudge_sec,
+        )
+
+    def toggle_pause_sync(self) -> None:
+        if self._current_track is None:
+            return
+        self.set_sync_paused(not self._is_paused)
+
+    def set_sync_paused(self, paused: bool) -> None:
+        if self._current_track is None or paused == self._is_paused:
+            return
+        if paused:
+            self._paused_at_time = self._current_playback_time()
+            self._is_paused = True
+            self._sync_timer.stop()
+            self._set_status("Lyrics paused")
+        else:
+            self._is_paused = False
+            self._user_nudge_sec = round(
+                compute_nudge_for_target_time(
+                    target_time=self._paused_at_time,
+                    match_offset=self._current_track.match_offset,
+                    capture_started_at=self._capture_started_at,
+                    now=time.monotonic(),
+                ),
+                2,
+            )
+            self._update_offset_badge()
+            if not self._sync_timer.isActive():
+                self._sync_timer.start()
+            self._set_status("Lyrics resumed")
+            self._on_sync_tick()
+        self._update_pause_button()
+
+    def _update_pause_button(self) -> None:
+        if hasattr(self, "_play_pause_btn"):
+            self._play_pause_btn.set_icon_name("play" if self._is_paused else "pause")
+
+    def _on_smtc_playback_changed(
+        self,
+        is_playing: bool,
+        smtc_title: str = "",
+        smtc_artist: str = "",
+    ) -> None:
+        if self._demo_mode or self._current_track is None or not self._settings.auto_media_sync:
+            return
+        # Ignore unrelated media sessions (e.g. pausing a separate video while listening to Discord)
+        if not smtc_matches_track(smtc_title, smtc_artist, self._current_track):
+            logger.debug(
+                "Ignored SMTC %s from unrelated media: %s - %s (active: %s)",
+                "play" if is_playing else "pause",
+                smtc_artist,
+                smtc_title,
+                self._current_track.display_name,
+            )
+            return
+        self.set_sync_paused(not is_playing)
+
+    def _on_smtc_track_changed(
+        self,
+        _new_title: str,
+        _new_artist: str,
+        prev_title: str = "",
+        prev_artist: str = "",
+    ) -> None:
+        if self._demo_mode or not self._settings.auto_spot:
+            return
+        # If a song is currently active, only auto-spot when THAT song's media player advances
+        # (so switching an unrelated browser video doesn't hijack Discord lyrics).
+        if self._current_track is not None and not smtc_matches_track(
+            prev_title, prev_artist, self._current_track
+        ):
+            return
+        now = time.monotonic()
+        if now < self._auto_spot_cooldown_until:
+            return
+        self._auto_spot_cooldown_until = now + 10.0
+        # Brief delay so the newly started track begins outputting audio
+        QTimer.singleShot(1800, self.trigger_identify)
+
+    def _on_smtc_seeked(
+        self,
+        delta_sec: float,
+        _new_pos_sec: float,
+        smtc_title: str = "",
+        smtc_artist: str = "",
+    ) -> None:
+        if self._demo_mode or self._current_track is None or not self._settings.auto_media_sync:
+            return
+        if not smtc_matches_track(smtc_title, smtc_artist, self._current_track):
+            logger.debug(
+                "Ignored SMTC seek (%.1fs) from unrelated media: %s - %s (active: %s)",
+                delta_sec,
+                smtc_artist,
+                smtc_title,
+                self._current_track.display_name,
+            )
+            return
+
+        now = time.monotonic()
+        if self._is_paused:
+            target = max(0.0, self._paused_at_time + delta_sec)
+            if self._current_track.duration_sec:
+                target = min(target, self._current_track.duration_sec)
+            self._paused_at_time = target
+            if self._status_label.text() == "Track ended":
+                self.set_sync_paused(False)
+            else:
+                self._timer_label.setText(format_timestamp(target))
+                self._lyrics_widget.update_time(target)
+        else:
+            cur_time = self._current_playback_time()
+            target = max(0.0, cur_time + delta_sec)
+            if self._current_track.duration_sec:
+                target = min(target, self._current_track.duration_sec)
+            # Adjust capture_started_at directly so the user's manual +/-0.5s nudge stays intact
+            self._capture_started_at = (
+                now + self._current_track.match_offset + self._user_nudge_sec - target
+            )
+            self._on_sync_tick()
+
+        logger.info(
+            "Auto-synced SMTC seek (%+.1fs) -> %s for %s",
+            delta_sec,
+            format_timestamp(target),
+            self._current_track.display_name,
+        )
+        self._set_status(f"Synced seek → {format_timestamp(target)}")
+
+    def _on_sync_tick(self) -> None:
+        if self._current_track is None or self._is_paused:
+            return
+
+        current_time = self._current_playback_time()
+
+        # In --demo mode, softly loop after the demo finishes so preview stays alive
+        if self._demo_mode and self._current_track.duration_sec and current_time > self._current_track.duration_sec:
+            self._capture_started_at = time.monotonic()
+            self._user_nudge_sec = 0.0
+            self._update_offset_badge()
+            current_time = 0.0
+        elif not self._demo_mode:
+            end_limit = None
+            if self._current_track.duration_sec:
+                end_limit = self._current_track.duration_sec + 3.0
+            else:
+                last_line = self._lyrics_widget.get_last_line_time()
+                if last_line is not None:
+                    end_limit = last_line + 12.0
+
+            if end_limit is not None and current_time > end_limit:
+                self.set_sync_paused(True)
+                self._set_status("Track ended")
+                if self._settings.auto_spot and time.monotonic() >= self._auto_spot_cooldown_until:
+                    self._auto_spot_cooldown_until = time.monotonic() + 12.0
+                    QTimer.singleShot(1200, self.trigger_identify)
+                return
+
+        self._timer_label.setText(format_timestamp(current_time))
+        self._lyrics_widget.update_time(current_time)
+
+    def nudge_sync(self, delta_sec: float) -> None:
+        if self._current_track is None:
+            return
+        if self._is_paused:
+            self._paused_at_time = max(0.0, self._paused_at_time + delta_sec)
+            self._timer_label.setText(format_timestamp(self._paused_at_time))
+            self._lyrics_widget.update_time(self._paused_at_time)
+            return
+        self._user_nudge_sec = round(self._user_nudge_sec + delta_sec, 2)
+        self._update_offset_badge()
+        self._on_sync_tick()
+
+    def reset_sync_nudge(self) -> None:
+        if self._current_track is None:
+            return
+        self._user_nudge_sec = 0.0
+        self._update_offset_badge()
+        if not self._is_paused:
+            self._on_sync_tick()
+
+    def _on_lyric_line_clicked(self, target_time: float) -> None:
+        if self._current_track is None:
+            return
+        if self._is_paused:
+            self._paused_at_time = target_time
+            self.set_sync_paused(False)
+            return
+        self._user_nudge_sec = round(
+            compute_nudge_for_target_time(
+                target_time=target_time,
+                match_offset=self._current_track.match_offset,
+                capture_started_at=self._capture_started_at,
+                now=time.monotonic(),
+            ),
+            2,
+        )
+        self._update_offset_badge()
+        self._on_sync_tick()
+
+    def copy_current_track(self) -> None:
+        if self._current_track is None:
+            return
+        try:
+            pyperclip.copy(self._current_track.display_name)
+            self._set_status("Track copied")
+        except Exception as exc:
+            logger.debug("Copy failed: %s", exc)
+
+    def copy_current_lyrics(self) -> None:
+        text = self._lyrics_widget.get_plain_text()
+        if not text:
+            return
+        try:
+            pyperclip.copy(text)
+            self._set_status("Lyrics copied")
+        except Exception as exc:
+            logger.debug("Copy lyrics failed: %s", exc)
+
+    def open_current_link(self) -> None:
+        if self._current_track is None or not self._current_track.share_url:
+            return
+        try:
+            webbrowser.open(self._current_track.share_url)
+        except Exception as exc:
+            logger.debug("Open link failed: %s", exc)
+
+    def open_music_search(self, service: str) -> None:
+        if self._current_track is None:
+            return
+        urls = build_music_search_urls(self._current_track)
+        url = urls.get(service)
+        if url:
+            try:
+                webbrowser.open(url)
+            except Exception as exc:
+                logger.debug("Open %s search failed: %s", service, exc)
+
+    # ------------------------------------------------------------------
+    # Visual Helpers
+    # ------------------------------------------------------------------
+
+    def _update_track_header(self, track: TrackInfo) -> None:
+        self._track_title_label.setText(track.title or "Unknown Title")
+        self._track_artist_label.setText(track.artist or "Unknown Artist")
+        if track.album:
+            self._track_album_label.setText(track.album)
+            self._track_album_label.setVisible(True)
+        else:
+            self._track_album_label.setVisible(False)
+
+        self._ov_track_label.setText(track.display_name)
+        self._more_btn.setEnabled(True)
+        self._act_copy_track.setEnabled(True)
+        self._open_spotify_act.setEnabled(True)
+        self._open_youtube_act.setEnabled(True)
+        self._open_shazam_act.setEnabled(bool(track.share_url))
+        low_url = (track.share_url or "").lower()
+        if "spotify.com" in low_url:
+            self._open_shazam_act.setText("Open on Spotify")
+        elif "youtube.com" in low_url or "youtu.be" in low_url:
+            self._open_shazam_act.setText("Open on YouTube")
+        elif "genius.com" in low_url:
+            self._open_shazam_act.setText("Open on Genius")
+        elif "shazam.com" in low_url:
+            self._open_shazam_act.setText("Open on Shazam")
+        else:
+            self._open_shazam_act.setText("Open Track Link")
+
+    def _update_offset_badge(self) -> None:
+        val = 0.0 if abs(self._user_nudge_sec) < 0.05 else self._user_nudge_sec
+        sign = "+" if val > 0 else ""
+        self._offset_badge_btn.setText(f"{sign}{val:.1f}s")
+
+    def _set_sync_controls_enabled(self, enabled: bool) -> None:
+        self._play_pause_btn.setEnabled(enabled)
+        self._nudge_back_btn.setEnabled(enabled)
+        self._nudge_fwd_btn.setEnabled(enabled)
+        self._offset_badge_btn.setEnabled(enabled)
+
+    def _set_listening_visuals(self, listening: bool) -> None:
+        self._pulse.set_listening(listening)
+        self._ov_pulse.set_listening(listening)
+        self._identify_btn.setVisible(not listening)
+        self._identify_btn.setEnabled(not listening)
+        self._cancel_btn.setVisible(listening)
+        self._level_bar.setVisible(listening)
+        if not listening:
+            self._level_bar.reset()
+        self._tray_identify_act.setEnabled(not listening)
+
+        icon = self._listening_icon if listening else self._idle_icon
+        self._tray.setIcon(icon)
+        self.setWindowIcon(icon)
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(icon)
+
+    def _set_status(self, text: str) -> None:
+        self._status_label.setText(text)
+        self._status_label.setToolTip(text)
+
+    def _on_overlay_lines_changed(self, current_text: str, next_text: str) -> None:
+        cur = current_text or "♪  •  •  •"
+        cleaned_next = (next_text or "").strip()
+
+        # Gently scale font size down for very long bars so compact overlay stays sleek & readable
+        base_cur = max(14, min(20, self._theme_config.lyric_font_size - 2))
+        if len(cur) > 78:
+            cur_px = max(12, base_cur - 4)
+        elif len(cur) > 48:
+            cur_px = max(13, base_cur - 2)
+        else:
+            cur_px = base_cur
+
+        base_next = max(11, min(14, self._theme_config.lyric_font_size - 6))
+        next_px = max(10, base_next - 1) if len(cleaned_next) > 56 else base_next
+
+        self._ov_current_line.setStyleSheet(f"font-size: {cur_px}px;")
+        self._ov_next_line.setStyleSheet(f"font-size: {next_px}px;")
+        self._ov_current_line.setText(cur)
+        self._ov_next_line.setText(cleaned_next)
+        self._ov_next_line.setVisible(bool(cleaned_next))
+        if self._overlay_mode:
+            self._fit_overlay_height()
+            self._ov_current_line.update()
+            self._ov_next_line.update()
+            self.update()
+
+    def _fit_overlay_height(self) -> None:
+        """Keep Compact Overlay sleek (~104px) while cleanly accommodating 2-line wrapped bars."""
+        if not self._overlay_mode:
+            return
+        # Outer margins (16*2) + overlay_layout margins (6*2)
+        avail_w = max(240, self.width() - 44)
+        cur_h = max(22, self._ov_current_line.heightForWidth(avail_w))
+        next_h = (
+            max(16, self._ov_next_line.heightForWidth(avail_w))
+            if self._ov_next_line.isVisible()
+            else 0
+        )
+        # Outer top/bottom (12+16) + header row (~26) + layout spacings (~8) + slight breathing room
+        needed = 64 + cur_h + next_h
+        target_h = max(104, min(168, needed))
+        if self.height() != target_h:
+            self.setFixedHeight(target_h)
+            screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                if self.y() + target_h > avail.bottom():
+                    self.move(self.x(), max(avail.top(), avail.bottom() - target_h))
+
+    def _animate_ambient_to(self, c1: QColor, c2: QColor) -> None:
+        self._target_c1 = QColor(c1)
+        self._target_c2 = QColor(c2)
+        if not self._color_anim_timer.isActive():
+            self._color_anim_timer.start()
+
+    def _step_ambient_colors(self) -> None:
+        done1, self._ambient_c1 = _lerp_color(self._ambient_c1, self._target_c1, 0.14)
+        done2, self._ambient_c2 = _lerp_color(self._ambient_c2, self._target_c2, 0.14)
+        self.update()
+        if done1 and done2:
+            self._color_anim_timer.stop()
+
+
+def _lerp_color(cur: QColor, target: QColor, factor: float) -> tuple[bool, QColor]:
+    dr = target.red() - cur.red()
+    dg = target.green() - cur.green()
+    db = target.blue() - cur.blue()
+    if abs(dr) <= 1 and abs(dg) <= 1 and abs(db) <= 1:
+        return True, QColor(target)
+    return (
+        False,
+        QColor(
+            int(cur.red() + dr * factor),
+            int(cur.green() + dg * factor),
+            int(cur.blue() + db * factor),
+        ),
+    )
