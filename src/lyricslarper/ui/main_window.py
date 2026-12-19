@@ -228,6 +228,30 @@ def create_rounded_pixmap(image_bytes: bytes, size: int = 64, radius: int = 12) 
 
 
 _TRAY_ICON_CACHE: dict[bool, QIcon] = {}
+_BADGE_PIXMAP_CACHE: dict[tuple[int, bool, int], QPixmap] = {}
+
+
+def render_app_badge_pixmap(size: int, listening: bool = False, radius: int = 0) -> QPixmap:
+    """Return a crisp cached QPixmap of the LyricsLarper icon (optionally rounded)."""
+    key = (int(size), bool(listening), int(radius))
+    cached = _BADGE_PIXMAP_CACHE.get(key)
+    if cached is not None and not cached.isNull():
+        return cached
+    icon = create_tray_icon(listening=listening)
+    pix = icon.pixmap(size, size)
+    if radius > 0 and not pix.isNull():
+        out = QPixmap(size, size)
+        out.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+        painter.setClipPath(path)
+        painter.drawPixmap(0, 0, pix)
+        painter.end()
+        pix = out
+    _BADGE_PIXMAP_CACHE[key] = pix
+    return pix
 
 
 def create_tray_icon(listening: bool = False) -> QIcon:
@@ -664,6 +688,7 @@ class MainWindow(QWidget):
         # Window chrome / mode state
         self._drag_offset: Optional[QPoint] = None
         self._overlay_mode = False
+        self._has_track_cover_art = False
         self._ov_cur_px: int = 0
         self._ov_next_px: int = 0
         self._click_through = False
@@ -764,6 +789,12 @@ class MainWindow(QWidget):
 
         self._pulse = ListeningPulseWidget(title_bar)
         title_row.addWidget(self._pulse)
+
+        self._brand_icon_label = QLabel(title_bar)
+        self._brand_icon_label.setFixedSize(22, 22)
+        self._brand_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._brand_icon_label.setPixmap(render_app_badge_pixmap(22, listening=False, radius=6))
+        title_row.addWidget(self._brand_icon_label)
 
         app_title = QLabel(APP_NAME, title_bar)
         app_title.setObjectName("AppTitle")
@@ -870,9 +901,7 @@ class MainWindow(QWidget):
         self._cover_label.setObjectName("CoverArtLabel")
         self._cover_label.setFixedSize(56, 56)
         self._cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._cover_label.setPixmap(
-            render_vector_icon("wave", color="#94A3B8", size=24).pixmap(24, 24)
-        )
+        self._cover_label.setPixmap(render_app_badge_pixmap(56, listening=False, radius=14))
         track_row.addWidget(self._cover_label)
 
         meta_col = QVBoxLayout()
@@ -990,6 +1019,7 @@ class MainWindow(QWidget):
         self._content_stack = QStackedWidget(full_page)
 
         self._lyrics_widget = LyricsWidget(self._content_stack)
+        self._lyrics_widget.set_message_icon(render_app_badge_pixmap(76, listening=False, radius=18))
         self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
         self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
         self._lyrics_widget.search_requested.connect(self.open_lyrics_picker)
@@ -1107,6 +1137,12 @@ class MainWindow(QWidget):
 
         self._ov_pulse = ListeningPulseWidget(overlay_page)
         ov_top.addWidget(self._ov_pulse)
+
+        self._ov_brand_icon = QLabel(overlay_page)
+        self._ov_brand_icon.setFixedSize(18, 18)
+        self._ov_brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_brand_icon.setPixmap(render_app_badge_pixmap(18, listening=False, radius=5))
+        ov_top.addWidget(self._ov_brand_icon)
 
         self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", overlay_page)
         self._ov_track_label.setObjectName("OverlayTrackMeta")
@@ -2038,8 +2074,9 @@ class MainWindow(QWidget):
             self._update_offset_badge()
             self._set_sync_controls_enabled(True)
             self._timer_label.setText("0:00")
-            self._cover_label.setPixmap(QPixmap())
-            self._cover_label.setText("♪")
+            self._has_track_cover_art = False
+            self._cover_label.setPixmap(render_app_badge_pixmap(56, listening=False, radius=14))
+            self._cover_label.setText("")
 
             # Fetch cover art for the manually selected song in the background
             if self._history_worker is not None and self._history_worker.isRunning():
@@ -2287,6 +2324,7 @@ class MainWindow(QWidget):
     def _on_cover_art_loaded(self, image_bytes: bytes) -> None:
         pix = create_rounded_pixmap(image_bytes, size=56, radius=14)
         if pix is not None:
+            self._has_track_cover_art = True
             self._cover_label.setPixmap(pix)
             self._cover_label.setText("")
 
@@ -2669,6 +2707,11 @@ class MainWindow(QWidget):
     def _set_listening_visuals(self, listening: bool) -> None:
         self._pulse.set_listening(listening)
         self._ov_pulse.set_listening(listening)
+        self._brand_icon_label.setPixmap(render_app_badge_pixmap(22, listening=listening, radius=6))
+        self._ov_brand_icon.setPixmap(render_app_badge_pixmap(18, listening=listening, radius=5))
+        self._lyrics_widget.set_message_icon(render_app_badge_pixmap(76, listening=listening, radius=18))
+        if not self._has_track_cover_art:
+            self._cover_label.setPixmap(render_app_badge_pixmap(56, listening=listening, radius=14))
         self._identify_btn.setVisible(not listening)
         self._identify_btn.setEnabled(not listening)
         self._cancel_btn.setVisible(listening)
