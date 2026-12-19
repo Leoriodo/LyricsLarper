@@ -13,7 +13,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QCursor, QMouseEvent, QPixmap
+from PySide6.QtGui import QCursor, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -182,12 +182,6 @@ class LyricsWidget(QWidget):
         msg_layout.setContentsMargins(20, 24, 20, 24)
         msg_layout.addStretch(1)
 
-        self._message_icon = QLabel(msg_page)
-        self._message_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._message_icon.setVisible(False)
-        self._message_icon.setStyleSheet("margin-bottom: 10px;")
-        msg_layout.addWidget(self._message_icon)
-
         self._message_title = QLabel("Ready to spot a track", msg_page)
         self._message_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._message_title.setWordWrap(True)
@@ -290,15 +284,6 @@ class LyricsWidget(QWidget):
         if not self._lines:
             return None
         return self._lines[-1].time_sec
-
-    def set_message_icon(self, pixmap: Optional[QPixmap]) -> None:
-        """Display a mascot/app icon above empty/listening status messages."""
-        if pixmap is not None and not pixmap.isNull():
-            self._message_icon.setPixmap(pixmap)
-            self._message_icon.setVisible(True)
-        else:
-            self._message_icon.clear()
-            self._message_icon.setVisible(False)
 
     def show_message(
         self,
