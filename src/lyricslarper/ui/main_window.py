@@ -789,12 +789,6 @@ class MainWindow(QWidget):
         self._pulse = ListeningPulseWidget(title_bar)
         title_row.addWidget(self._pulse)
 
-        self._brand_icon_label = QLabel(title_bar)
-        self._brand_icon_label.setFixedSize(22, 22)
-        self._brand_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._brand_icon_label.setPixmap(render_app_badge_pixmap(22, listening=False, radius=6))
-        title_row.addWidget(self._brand_icon_label)
-
         app_title = QLabel(APP_NAME, title_bar)
         app_title.setObjectName("AppTitle")
         title_row.addWidget(app_title)
@@ -1020,6 +1014,7 @@ class MainWindow(QWidget):
         self._content_stack = QStackedWidget(full_page)
 
         self._lyrics_widget = LyricsWidget(self._content_stack)
+        self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=False, radius=20))
         self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
         self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
         self._lyrics_widget.search_requested.connect(self.open_lyrics_picker)
@@ -1137,12 +1132,6 @@ class MainWindow(QWidget):
 
         self._ov_pulse = ListeningPulseWidget(overlay_page)
         ov_top.addWidget(self._ov_pulse)
-
-        self._ov_brand_icon = QLabel(overlay_page)
-        self._ov_brand_icon.setFixedSize(18, 18)
-        self._ov_brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._ov_brand_icon.setPixmap(render_app_badge_pixmap(18, listening=False, radius=5))
-        ov_top.addWidget(self._ov_brand_icon)
 
         self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", overlay_page)
         self._ov_track_label.setObjectName("OverlayTrackMeta")
@@ -2707,8 +2696,7 @@ class MainWindow(QWidget):
     def _set_listening_visuals(self, listening: bool) -> None:
         self._pulse.set_listening(listening)
         self._ov_pulse.set_listening(listening)
-        self._brand_icon_label.setPixmap(render_app_badge_pixmap(22, listening=listening, radius=6))
-        self._ov_brand_icon.setPixmap(render_app_badge_pixmap(18, listening=listening, radius=5))
+        self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=listening, radius=20))
         self._identify_btn.setVisible(not listening)
         self._identify_btn.setEnabled(not listening)
         self._cancel_btn.setVisible(listening)
