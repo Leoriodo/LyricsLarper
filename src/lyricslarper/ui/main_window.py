@@ -664,6 +664,8 @@ class MainWindow(QWidget):
         # Window chrome / mode state
         self._drag_offset: Optional[QPoint] = None
         self._overlay_mode = False
+        self._ov_cur_px: int = 0
+        self._ov_next_px: int = 0
         self._click_through = False
         self._always_on_top = False
         self._pre_overlay_size = (460, 600)
@@ -1461,7 +1463,9 @@ class MainWindow(QWidget):
                 dpr = float(self.devicePixelRatioF() or 1.0)
                 min_w = int(round(self.minimumWidth() * dpr))
                 min_h = int(round(self.minimumHeight() * dpr))
-                if handle_get_minmax_info(hwnd, int(msg.lParam), min_w, min_h):
+                max_w = int(round(self.maximumWidth() * dpr)) if self.maximumWidth() < 16777215 else 0
+                max_h = int(round(self.maximumHeight() * dpr)) if self.maximumHeight() < 16777215 else 0
+                if handle_get_minmax_info(hwnd, int(msg.lParam), min_w, min_h, max_w, max_h):
                     return True, 0
 
             if msg_id == WM_NCCALCSIZE:
@@ -1695,6 +1699,7 @@ class MainWindow(QWidget):
 
             # Single rock-solid compact size: fits 2-line wrapped lyrics without ever resizing mid-song
             self.setFixedSize(520, 128)
+            self.resize(520, 128)
 
             if self._settings.overlay_position:
                 screens = [
@@ -1714,8 +1719,11 @@ class MainWindow(QWidget):
             if not self._always_on_top:
                 self.set_always_on_top(True, persist=False)
             self._sync_win32_styles()
+            # Re-assert exact fixed overlay geometry after Win32 frame/style updates
+            self.setFixedSize(520, 128)
+            self.resize(520, 128)
 
-            # Sync active/next lines and ensure timer & repaint are live after Win32 frame update
+            # Sync active/next lines (or current placeholder) and ensure timer & repaint are live
             if self._lyrics_widget.has_synced_lyrics:
                 cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
                 self._on_overlay_lines_changed(cur_line, nxt_line)
@@ -1723,6 +1731,10 @@ class MainWindow(QWidget):
                     if not self._sync_timer.isActive():
                         self._sync_timer.start()
                     self._on_sync_tick()
+            else:
+                self._apply_overlay_font_sizes(
+                    self._ov_current_line.text(), self._ov_next_line.text()
+                )
             QTimer.singleShot(50, self._refresh_overlay_repaint)
         else:
             self._settings.overlay_position = [self.x(), self.y()]
@@ -2178,9 +2190,16 @@ class MainWindow(QWidget):
             c1 = QColor(*preset.primary_rgb)
             c2 = QColor(*preset.secondary_rgb)
         self._animate_ambient_to(c1, c2)
-        if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
-            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
-            self._on_overlay_lines_changed(cur_line, nxt_line)
+        self._ov_cur_px = 0
+        self._ov_next_px = 0
+        if self._overlay_mode:
+            if self._lyrics_widget.has_synced_lyrics:
+                cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+                self._on_overlay_lines_changed(cur_line, nxt_line)
+            else:
+                self._apply_overlay_font_sizes(
+                    self._ov_current_line.text(), self._ov_next_line.text()
+                )
         self.update()
 
     # ------------------------------------------------------------------
@@ -2669,12 +2688,9 @@ class MainWindow(QWidget):
         self._status_label.setText(text)
         self._status_label.setToolTip(text)
 
-    def _on_overlay_lines_changed(self, current_text: str, next_text: str) -> None:
-        cur = current_text or "♪  •  •  •"
-        cleaned_next = (next_text or "").strip()
-
-        # Gently scale font size via QFont (no QSS repolish, no window resizing mid-song)
-        base_cur = max(14, min(18, self._theme_config.lyric_font_size - 2))
+    def _apply_overlay_font_sizes(self, cur: str, cleaned_next: str) -> None:
+        """Apply theme-aware overlay font sizes via QSS only when the target pixel size changes."""
+        base_cur = max(14, min(20, self._theme_config.lyric_font_size - 2))
         if len(cur) > 78:
             cur_px = max(12, base_cur - 4)
         elif len(cur) > 48:
@@ -2682,19 +2698,22 @@ class MainWindow(QWidget):
         else:
             cur_px = base_cur
 
-        base_next = max(11, min(13, self._theme_config.lyric_font_size - 6))
+        base_next = max(11, min(14, self._theme_config.lyric_font_size - 6))
         next_px = max(10, base_next - 1) if len(cleaned_next) > 56 else base_next
 
-        cur_font = self._ov_current_line.font()
-        if cur_font.pixelSize() != cur_px:
-            cur_font.setPixelSize(cur_px)
-            self._ov_current_line.setFont(cur_font)
+        if cur_px != self._ov_cur_px:
+            self._ov_cur_px = cur_px
+            self._ov_current_line.setStyleSheet(f"font-size: {cur_px}px;")
 
-        nxt_font = self._ov_next_line.font()
-        if nxt_font.pixelSize() != next_px:
-            nxt_font.setPixelSize(next_px)
-            self._ov_next_line.setFont(nxt_font)
+        if next_px != self._ov_next_px:
+            self._ov_next_px = next_px
+            self._ov_next_line.setStyleSheet(f"font-size: {next_px}px;")
 
+    def _on_overlay_lines_changed(self, current_text: str, next_text: str) -> None:
+        cur = current_text or "♪  •  •  •"
+        cleaned_next = (next_text or "").strip()
+
+        self._apply_overlay_font_sizes(cur, cleaned_next)
         self._ov_current_line.setText(cur)
         self._ov_next_line.setText(cleaned_next)
         if self._overlay_mode:
@@ -2703,12 +2722,19 @@ class MainWindow(QWidget):
             self.update()
 
     def _refresh_overlay_repaint(self) -> None:
-        """Force a clean layered repaint shortly after entering Overlay Mode."""
+        """Re-enforce fixed compact geometry and force a clean repaint after entering Overlay Mode."""
         if not self._overlay_mode:
             return
+        if self.width() != 520 or self.height() != 128:
+            self.setFixedSize(520, 128)
+            self.resize(520, 128)
         if self._lyrics_widget.has_synced_lyrics:
             cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
             self._on_overlay_lines_changed(cur_line, nxt_line)
+        else:
+            self._apply_overlay_font_sizes(
+                self._ov_current_line.text(), self._ov_next_line.text()
+            )
         self._overlay_page.update()
         self.repaint()
 

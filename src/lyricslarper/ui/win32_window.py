@@ -473,8 +473,10 @@ def handle_get_minmax_info(
     lparam: int,
     min_width_px: int = 0,
     min_height_px: int = 0,
+    max_width_px: int = 0,
+    max_height_px: int = 0,
 ) -> bool:
-    """Populate MINMAXINFO from the monitor work area so maximize expands reliably."""
+    """Populate MINMAXINFO from the monitor work area so maximize & fixed overlay sizes behave cleanly."""
     user32 = _get_user32()
     if user32 is None or not hwnd or not lparam:
         return False
@@ -507,6 +509,10 @@ def handle_get_minmax_info(
             mmi.ptMinTrackSize.x = int(min_width_px)
         if min_height_px > 0:
             mmi.ptMinTrackSize.y = int(min_height_px)
+        if max_width_px > 0:
+            mmi.ptMaxTrackSize.x = int(max_width_px)
+        if max_height_px > 0:
+            mmi.ptMaxTrackSize.y = int(max_height_px)
         return True
     except Exception as exc:
         logger.debug("handle_get_minmax_info failed: %s", exc)
