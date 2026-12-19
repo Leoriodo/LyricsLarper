@@ -142,4 +142,4 @@ class TestThemeStoreAndConfig:
         cfg = ThemeConfig(preset="rose", accent_color="#F472B6", lyric_font_size=22)
         qss = build_dynamic_theme_qss(cfg)
         assert "rgba(244, 114, 182" in qss
-        assert "font-size: 21px;" in qss
+        assert "font-size: 18px;" in qss

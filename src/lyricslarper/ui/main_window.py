@@ -1150,7 +1150,6 @@ class MainWindow(QWidget):
         self._ov_next_line.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         self._ov_next_line.setWordWrap(True)
         self._ov_next_line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self._ov_next_line.setVisible(False)
         overlay_layout.addWidget(self._ov_next_line)
 
         self._mode_stack.addWidget(overlay_page)
@@ -1694,18 +1693,8 @@ class MainWindow(QWidget):
             self._mode_stack.setCurrentIndex(1)
             self._mode_stack.updateGeometry()
 
-            self.setFixedWidth(520)
-            self.setMinimumHeight(98)
-            self.setMaximumHeight(168)
-
-            # Sync current active/next lyric immediately so overlay is never stale
-            if self._lyrics_widget.has_synced_lyrics:
-                cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
-                self._on_overlay_lines_changed(cur_line, nxt_line)
-                if self._current_track is not None and not self._is_paused and not self._sync_timer.isActive():
-                    self._sync_timer.start()
-            else:
-                self._fit_overlay_height()
+            # Single rock-solid compact size: fits 2-line wrapped lyrics without ever resizing mid-song
+            self.setFixedSize(520, 128)
 
             if self._settings.overlay_position:
                 screens = [
@@ -1716,8 +1705,8 @@ class MainWindow(QWidget):
                 ox, oy, _, _ = clamp_rect_to_screens(
                     self._settings.overlay_position[0],
                     self._settings.overlay_position[1],
-                    self.width(),
-                    self.height(),
+                    520,
+                    128,
                     screens,
                 )
                 self.move(ox, oy)
@@ -1725,6 +1714,16 @@ class MainWindow(QWidget):
             if not self._always_on_top:
                 self.set_always_on_top(True, persist=False)
             self._sync_win32_styles()
+
+            # Sync active/next lines and ensure timer & repaint are live after Win32 frame update
+            if self._lyrics_widget.has_synced_lyrics:
+                cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+                self._on_overlay_lines_changed(cur_line, nxt_line)
+                if self._current_track is not None and not self._is_paused:
+                    if not self._sync_timer.isActive():
+                        self._sync_timer.start()
+                    self._on_sync_tick()
+            QTimer.singleShot(50, self._refresh_overlay_repaint)
         else:
             self._settings.overlay_position = [self.x(), self.y()]
             self._settings_store.save(self._settings)
@@ -2179,8 +2178,9 @@ class MainWindow(QWidget):
             c1 = QColor(*preset.primary_rgb)
             c2 = QColor(*preset.secondary_rgb)
         self._animate_ambient_to(c1, c2)
-        if self._overlay_mode:
-            self._fit_overlay_height()
+        if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
+            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+            self._on_overlay_lines_changed(cur_line, nxt_line)
         self.update()
 
     # ------------------------------------------------------------------
@@ -2418,6 +2418,11 @@ class MainWindow(QWidget):
                 self._current_track.display_name,
             )
             return
+        logger.info(
+            "SMTC playback %s for %s",
+            "resumed" if is_playing else "paused",
+            self._current_track.display_name,
+        )
         self.set_sync_paused(not is_playing)
 
     def _on_smtc_track_changed(
@@ -2668,8 +2673,8 @@ class MainWindow(QWidget):
         cur = current_text or "♪  •  •  •"
         cleaned_next = (next_text or "").strip()
 
-        # Gently scale font size down for very long bars so compact overlay stays sleek & readable
-        base_cur = max(14, min(20, self._theme_config.lyric_font_size - 2))
+        # Gently scale font size via QFont (no QSS repolish, no window resizing mid-song)
+        base_cur = max(14, min(18, self._theme_config.lyric_font_size - 2))
         if len(cur) > 78:
             cur_px = max(12, base_cur - 4)
         elif len(cur) > 48:
@@ -2677,42 +2682,35 @@ class MainWindow(QWidget):
         else:
             cur_px = base_cur
 
-        base_next = max(11, min(14, self._theme_config.lyric_font_size - 6))
+        base_next = max(11, min(13, self._theme_config.lyric_font_size - 6))
         next_px = max(10, base_next - 1) if len(cleaned_next) > 56 else base_next
 
-        self._ov_current_line.setStyleSheet(f"font-size: {cur_px}px;")
-        self._ov_next_line.setStyleSheet(f"font-size: {next_px}px;")
+        cur_font = self._ov_current_line.font()
+        if cur_font.pixelSize() != cur_px:
+            cur_font.setPixelSize(cur_px)
+            self._ov_current_line.setFont(cur_font)
+
+        nxt_font = self._ov_next_line.font()
+        if nxt_font.pixelSize() != next_px:
+            nxt_font.setPixelSize(next_px)
+            self._ov_next_line.setFont(nxt_font)
+
         self._ov_current_line.setText(cur)
         self._ov_next_line.setText(cleaned_next)
-        self._ov_next_line.setVisible(bool(cleaned_next))
         if self._overlay_mode:
-            self._fit_overlay_height()
             self._ov_current_line.update()
             self._ov_next_line.update()
             self.update()
 
-    def _fit_overlay_height(self) -> None:
-        """Keep Compact Overlay sleek (~104px) while cleanly accommodating 2-line wrapped bars."""
+    def _refresh_overlay_repaint(self) -> None:
+        """Force a clean layered repaint shortly after entering Overlay Mode."""
         if not self._overlay_mode:
             return
-        # Outer margins (16*2) + overlay_layout margins (6*2)
-        avail_w = max(240, self.width() - 44)
-        cur_h = max(22, self._ov_current_line.heightForWidth(avail_w))
-        next_h = (
-            max(16, self._ov_next_line.heightForWidth(avail_w))
-            if self._ov_next_line.isVisible()
-            else 0
-        )
-        # Outer top/bottom (12+16) + header row (~26) + layout spacings (~8) + slight breathing room
-        needed = 64 + cur_h + next_h
-        target_h = max(104, min(168, needed))
-        if self.height() != target_h:
-            self.setFixedHeight(target_h)
-            screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
-            if screen is not None:
-                avail = screen.availableGeometry()
-                if self.y() + target_h > avail.bottom():
-                    self.move(self.x(), max(avail.top(), avail.bottom() - target_h))
+        if self._lyrics_widget.has_synced_lyrics:
+            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+            self._on_overlay_lines_changed(cur_line, nxt_line)
+        self._overlay_page.update()
+        self.repaint()
 
     def _animate_ambient_to(self, c1: QColor, c2: QColor) -> None:
         self._target_c1 = QColor(c1)

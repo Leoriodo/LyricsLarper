@@ -277,13 +277,11 @@ QPlainTextEdit#PlainLyricsView {
 /* Compact 2-Line Gaming Overlay Mode */
 #OverlayCurrentLine {
     color: #FFFFFF;
-    font-size: 18px;
     font-weight: 700;
 }
 
 #OverlayNextLine {
     color: rgba(226, 232, 240, 0.58);
-    font-size: 13px;
     font-weight: 500;
 }
 

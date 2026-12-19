@@ -165,8 +165,6 @@ def build_dynamic_theme_qss(config: ThemeConfig) -> str:
     """Generate dynamic QSS rules applying the chosen accent color and lyric sizing."""
     cfg = config.normalized()
     r, g, b = hex_to_rgb(cfg.accent_color)
-    ov_cur_size = max(14, cfg.lyric_font_size - 1)
-    ov_next_size = max(11, cfg.lyric_font_size - 6)
 
     return f"""
 QPushButton#IdentifyBtn {{
@@ -186,14 +184,6 @@ QPushButton#OffsetBadgeBtn {{
 QPlainTextEdit#PlainLyricsView {{
     selection-background-color: rgba({r}, {g}, {b}, 0.35);
     font-size: {max(12, cfg.lyric_font_size - 4)}px;
-}}
-
-#OverlayCurrentLine {{
-    font-size: {ov_cur_size}px;
-}}
-
-#OverlayNextLine {{
-    font-size: {ov_next_size}px;
 }}
 
 #OverlayTrackMeta {{
