@@ -198,6 +198,7 @@ class IconButton(QPushButton):
         self._filled_primary = filled_primary
         self._hovered = False
         self._pressed = False
+        self._has_badge = False
         self._accent_color = QColor("#38BDF8")
 
         self.setFixedSize(size, size)
@@ -234,6 +235,14 @@ class IconButton(QPushButton):
     def clear_hover(self) -> None:
         self._pressed = False
         self.set_hovered(False)
+
+    def set_badge(self, visible: bool) -> None:
+        """Show or hide a subtle notification dot in the top-right corner (e.g. update available)."""
+        visible = bool(visible)
+        if visible == self._has_badge:
+            return
+        self._has_badge = visible
+        self.update()
 
     def _refresh_icon(self) -> None:
         if not self.isEnabled():
@@ -309,3 +318,12 @@ class IconButton(QPushButton):
             ix = int(round((self.width() - iw) / 2.0))
             iy = int(round((self.height() - iw) / 2.0))
             icon.paint(painter, ix, iy, iw, iw)
+
+        # Subtle top-right notification dot (e.g. update available on Settings button)
+        if self._has_badge:
+            dot_d = 6.5
+            dx = self.width() - dot_d - 3.5
+            dy = 3.5
+            painter.setPen(QPen(QColor(15, 23, 42, 220), 1.4))
+            painter.setBrush(QBrush(self._accent_color))
+            painter.drawEllipse(QRectF(dx, dy, dot_d, dot_d))

@@ -100,6 +100,7 @@ class SettingsPanel(QWidget):
     switch_to_theme = Signal()
     status_message = Signal(str)
     relaunch_requested = Signal()
+    update_available = Signal(str)  # latest version string, or "" when up to date
 
     _MODEL_CHOICES: list[tuple[str, str]] = [
         ("tiny", "Tiny — Fastest (~75 MB one-time download)"),
@@ -119,6 +120,7 @@ class SettingsPanel(QWidget):
         self._upd_check_worker: Optional[_UpdateCheckWorker] = None
         self._upd_install_worker: Optional[_UpdateInstallWorker] = None
         self._pending_update: Optional[UpdateInfo] = None
+        self._silent_update_check: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
@@ -550,18 +552,24 @@ class SettingsPanel(QWidget):
         except Exception:
             self.status_message.emit(str(data_dir))
 
-    def trigger_update_check(self) -> None:
-        """Start a non-blocking GitHub Releases update check."""
+    def trigger_update_check(self, silent: bool = False) -> None:
+        """Start a non-blocking GitHub Releases update check.
+
+        When ``silent=True`` (used once on startup), errors and 'up to date' results do not
+        interrupt the status bar — only an actual newer release lights up the Settings badge.
+        """
         if (
             (self._upd_check_worker is not None and self._upd_check_worker.isRunning())
             or (self._upd_install_worker is not None and self._upd_install_worker.isRunning())
         ):
             return
+        self._silent_update_check = bool(silent)
         self._check_upd_btn.setEnabled(False)
-        self._check_upd_btn.setText("Checking...")
-        self._install_upd_btn.setVisible(False)
-        self._upd_status_lbl.setText("Checking GitHub for the latest release...")
-        self._upd_status_lbl.setVisible(True)
+        if not silent:
+            self._check_upd_btn.setText("Checking...")
+            self._install_upd_btn.setVisible(False)
+            self._upd_status_lbl.setText("Checking GitHub for the latest release...")
+            self._upd_status_lbl.setVisible(True)
 
         worker = _UpdateCheckWorker(parent=self)
         worker.result_ready.connect(self._on_update_check_result)
@@ -570,12 +578,14 @@ class SettingsPanel(QWidget):
         worker.start()
 
     def _on_update_check_result(self, info: UpdateInfo) -> None:
+        silent = self._silent_update_check
         self._pending_update = info if info.has_update else None
         if info.error:
-            self._upd_status_lbl.setText(info.error)
-            self._upd_status_lbl.setVisible(True)
-            self._install_upd_btn.setVisible(False)
-            self.status_message.emit(info.error)
+            if not silent:
+                self._upd_status_lbl.setText(info.error)
+                self._upd_status_lbl.setVisible(True)
+                self._install_upd_btn.setVisible(False)
+                self.status_message.emit(info.error)
             return
 
         if info.has_update:
@@ -594,12 +604,16 @@ class SettingsPanel(QWidget):
             self._install_upd_btn.setText(f"Update to v{info.latest_version}")
             self._install_upd_btn.setEnabled(True)
             self._install_upd_btn.setVisible(True)
-            self.status_message.emit(f"Update available: v{info.latest_version}")
+            self.update_available.emit(info.latest_version)
+            if not silent:
+                self.status_message.emit(f"Update available: v{info.latest_version}")
         else:
-            self._upd_status_lbl.setText(f"You're up to date (v{info.current_version}).")
-            self._upd_status_lbl.setVisible(True)
-            self._install_upd_btn.setVisible(False)
-            self.status_message.emit(f"LyricsLarper is up to date (v{info.current_version})")
+            self.update_available.emit("")
+            if not silent:
+                self._upd_status_lbl.setText(f"You're up to date (v{info.current_version}).")
+                self._upd_status_lbl.setVisible(True)
+                self._install_upd_btn.setVisible(False)
+                self.status_message.emit(f"LyricsLarper is up to date (v{info.current_version})")
 
     def _on_update_check_done(self) -> None:
         self._upd_check_worker = None

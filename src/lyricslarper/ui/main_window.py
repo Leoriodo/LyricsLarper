@@ -725,6 +725,9 @@ class MainWindow(QWidget):
 
         if demo_mode:
             QTimer.singleShot(120, self.load_demo_track)
+        else:
+            # Silent background check for GitHub Releases shortly after launch (never blocks startup)
+            QTimer.singleShot(3500, self._run_silent_startup_update_check)
 
         if start_minimized:
             self.hide()
@@ -1041,6 +1044,7 @@ class MainWindow(QWidget):
         self._settings_panel.switch_to_theme.connect(lambda: self.set_active_view(self._VIEW_THEME))
         self._settings_panel.status_message.connect(self._set_status)
         self._settings_panel.relaunch_requested.connect(self.relaunch_application)
+        self._settings_panel.update_available.connect(self._on_update_available_badge)
         self._content_stack.addWidget(self._settings_panel)
 
         self._lyrics_picker_panel = LyricsPickerPanel(self._content_stack)
@@ -1136,6 +1140,31 @@ class MainWindow(QWidget):
         self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", overlay_page)
         self._ov_track_label.setObjectName("OverlayTrackMeta")
         ov_top.addWidget(self._ov_track_label, 1)
+
+        # Hover-only micro sync nudge pills (hidden until cursor hovers over Overlay)
+        self._ov_nudge_widget = QWidget(overlay_page)
+        ov_nudge_layout = QHBoxLayout(self._ov_nudge_widget)
+        ov_nudge_layout.setContentsMargins(0, 0, 0, 0)
+        ov_nudge_layout.setSpacing(3)
+
+        self._ov_nudge_back_btn = QPushButton("-0.5s", self._ov_nudge_widget)
+        self._ov_nudge_back_btn.setObjectName("OverlayNudgeBtn")
+        self._ov_nudge_back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ov_nudge_back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ov_nudge_back_btn.setToolTip("Shift lyrics 0.5s earlier")
+        self._ov_nudge_back_btn.clicked.connect(lambda: self.nudge_sync(-0.5))
+        ov_nudge_layout.addWidget(self._ov_nudge_back_btn)
+
+        self._ov_nudge_fwd_btn = QPushButton("+0.5s", self._ov_nudge_widget)
+        self._ov_nudge_fwd_btn.setObjectName("OverlayNudgeBtn")
+        self._ov_nudge_fwd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ov_nudge_fwd_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ov_nudge_fwd_btn.setToolTip("Shift lyrics 0.5s later")
+        self._ov_nudge_fwd_btn.clicked.connect(lambda: self.nudge_sync(0.5))
+        ov_nudge_layout.addWidget(self._ov_nudge_fwd_btn)
+
+        self._ov_nudge_widget.setVisible(False)
+        ov_top.addWidget(self._ov_nudge_widget)
 
         ct_hint = (
             f"Press {self._clickthrough_hotkey_pretty} or click System Tray icon to toggle off"
@@ -1439,9 +1468,27 @@ class MainWindow(QWidget):
             self._clear_all_stale_hovers()
         super().changeEvent(event)
 
+    def enterEvent(self, event) -> None:
+        self._update_overlay_hover_controls(hovered=True)
+        super().enterEvent(event)
+
     def leaveEvent(self, event: QEvent) -> None:
         self._clear_all_stale_hovers()
+        self._update_overlay_hover_controls(hovered=False)
         super().leaveEvent(event)
+
+    def _update_overlay_hover_controls(self, hovered: bool) -> None:
+        """Show compact -0.5s/+0.5s nudge pills ONLY while hovering the Overlay window."""
+        if not hasattr(self, "_ov_nudge_widget"):
+            return
+        should_show = (
+            bool(hovered)
+            and self._overlay_mode
+            and not self._click_through
+            and self._current_track is not None
+        )
+        if self._ov_nudge_widget.isVisible() != should_show:
+            self._ov_nudge_widget.setVisible(should_show)
 
     def _clear_all_stale_hovers(self, except_widget: Optional[QWidget] = None) -> None:
         """Ensure no button retains a stuck hover highlight when transitioning to non-client areas."""
@@ -1780,6 +1827,7 @@ class MainWindow(QWidget):
             self._sync_win32_styles()
             self._lyrics_widget.force_recenter()
 
+        self._update_overlay_hover_controls(hovered=self.underMouse())
         self.update()
 
     def toggle_click_through(self) -> None:
@@ -1804,6 +1852,7 @@ class MainWindow(QWidget):
             self.set_always_on_top(True)
 
         self._apply_window_flags()
+        self._update_overlay_hover_controls(hovered=self.underMouse())
         if enabled:
             hint = f" ({self._clickthrough_hotkey_pretty} to disable)" if self._clickthrough_hotkey_pretty else ""
             self._set_status(f"Click-Through ON{hint}")
@@ -2102,6 +2151,20 @@ class MainWindow(QWidget):
     def _check_updates_from_tray(self) -> None:
         self._open_panel_from_tray(self._VIEW_SETTINGS)
         self._settings_panel.trigger_update_check()
+
+    def _run_silent_startup_update_check(self) -> None:
+        if not self._quitting and hasattr(self, "_settings_panel"):
+            self._settings_panel.trigger_update_check(silent=True)
+
+    def _on_update_available_badge(self, latest_version: str) -> None:
+        has_upd = bool((latest_version or "").strip())
+        if hasattr(self, "_settings_btn"):
+            self._settings_btn.set_badge(has_upd)
+            self._settings_btn.setToolTip(
+                f"Settings & Theme — Update v{latest_version} available!"
+                if has_upd
+                else "Settings & Theme Customization"
+            )
 
     def relaunch_application(self) -> None:
         """Restart LyricsLarper cleanly after an in-app update finishes."""

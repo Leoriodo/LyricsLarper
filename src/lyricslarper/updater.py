@@ -86,8 +86,9 @@ def parse_github_release_payload(
     notes = str(payload.get("body") or "").strip()
     published_at = str(payload.get("published_at") or "").strip()
 
-    # Prefer an explicitly attached .zip release asset; otherwise fall back to GitHub's zipball
-    download_url = ""
+    # Use GitHub's zipball_url (source archive) for source-based installs; only pick an attached
+    # .zip asset if it's explicitly a source package (skip compiled Windows/exe binary bundles).
+    download_url = str(payload.get("zipball_url") or "").strip()
     assets = payload.get("assets")
     if isinstance(assets, list):
         for asset in assets:
@@ -95,11 +96,18 @@ def parse_github_release_payload(
                 continue
             name = str(asset.get("name") or "").lower()
             url = str(asset.get("browser_download_url") or "").strip()
-            if name.endswith(".zip") and url:
+            if name.endswith(".zip") and "source" in name and url:
                 download_url = url
                 break
-    if not download_url:
-        download_url = str(payload.get("zipball_url") or "").strip()
+        if not download_url:
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "").lower()
+                url = str(asset.get("browser_download_url") or "").strip()
+                if name.endswith(".zip") and not any(k in name for k in ("win", "exe", "x64", "setup")) and url:
+                    download_url = url
+                    break
 
     return UpdateInfo(
         current_version=current_version,

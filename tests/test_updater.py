@@ -37,7 +37,7 @@ class TestVersionComparison:
 
 
 class TestGitHubPayloadParsing:
-    def test_prefers_zip_asset_over_zipball(self) -> None:
+    def test_prefers_zipball_over_windows_exe_binary_asset(self) -> None:
         payload = {
             "tag_name": "v1.2.0",
             "html_url": "https://github.com/Leoriodo/LyricsLarper/releases/tag/v1.2.0",
@@ -46,16 +46,35 @@ class TestGitHubPayloadParsing:
             "zipball_url": "https://api.github.com/repos/Leoriodo/LyricsLarper/zipball/v1.2.0",
             "assets": [
                 {
-                    "name": "LyricsLarper-v1.2.0.zip",
-                    "browser_download_url": "https://github.com/Leoriodo/LyricsLarper/releases/download/v1.2.0/LyricsLarper-v1.2.0.zip",
+                    "name": "LyricsLarper-Windows-x64.zip",
+                    "browser_download_url": "https://github.com/Leoriodo/LyricsLarper/releases/download/v1.2.0/LyricsLarper-Windows-x64.zip",
                 }
             ],
         }
         info = parse_github_release_payload(payload, current_version="1.0.0")
         assert info.has_update is True
         assert info.latest_version == "1.2.0"
-        assert info.download_url.endswith("LyricsLarper-v1.2.0.zip")
+        assert info.download_url == payload["zipball_url"]
         assert "awesome" in info.release_notes
+
+    def test_prefers_explicit_source_zip_asset_when_present(self) -> None:
+        payload = {
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/Leoriodo/LyricsLarper/releases/tag/v1.2.0",
+            "zipball_url": "https://api.github.com/repos/Leoriodo/LyricsLarper/zipball/v1.2.0",
+            "assets": [
+                {
+                    "name": "LyricsLarper-Windows-x64.zip",
+                    "browser_download_url": "https://example.com/LyricsLarper-Windows-x64.zip",
+                },
+                {
+                    "name": "LyricsLarper-source-v1.2.0.zip",
+                    "browser_download_url": "https://example.com/LyricsLarper-source-v1.2.0.zip",
+                },
+            ],
+        }
+        info = parse_github_release_payload(payload, current_version="1.0.0")
+        assert info.download_url.endswith("LyricsLarper-source-v1.2.0.zip")
 
     def test_falls_back_to_zipball_and_detects_up_to_date(self) -> None:
         payload = {

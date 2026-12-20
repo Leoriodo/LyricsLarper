@@ -1,0 +1,99 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt pyinstaller
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          python -m pytest -v
+
+      - name: Generate Windows .ico icon
+        shell: pwsh
+        run: |
+          python -c "import sys; from pathlib import Path; sys.path.insert(0, 'src'); from lyricslarper.shortcuts import generate_app_icon; p = generate_app_icon(Path('build/lyricslarper.ico'), force=True); print('Icon ready:', p, p.stat().st_size)"
+
+      - name: Build standalone Windows executable (PyInstaller)
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --onedir `
+            --windowed `
+            --noconfirm `
+            --clean `
+            --name LyricsLarper `
+            --icon build/lyricslarper.ico `
+            --paths src `
+            --add-data "src/lyricslarper/ui/styles.qss;lyricslarper/ui" `
+            --add-data "src/lyricslarper/ui/assets;lyricslarper/ui/assets" `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --collect-all onnxruntime `
+            --collect-all shazamio `
+            --collect-all shazamio_core `
+            --collect-all proc_tap `
+            --collect-all pyaudiowpatch `
+            --collect-all syncedlyrics `
+            --collect-all windows_toasts `
+            --collect-all winrt `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.Qt3DRender `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.QtQml `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtPdfWidgets `
+            --exclude-module PySide6.QtMultimedia `
+            --exclude-module PySide6.QtSql `
+            lyricslarper.pyw
+
+      - name: Smoke-test bundled executable imports
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/LyricsLarper/LyricsLarper.exe")) {
+            Write-Error "LyricsLarper.exe was not generated!"
+            exit 1
+          }
+          Get-Item "dist/LyricsLarper/LyricsLarper.exe" | Select-Object Name, Length
+
+      - name: Package Windows ZIP archive
+        shell: pwsh
+        run: |
+          Copy-Item "README.md" "dist/LyricsLarper/README.md"
+          Copy-Item "LICENSE" "dist/LyricsLarper/LICENSE"
+          Compress-Archive -Path "dist/LyricsLarper" -DestinationPath "LyricsLarper-Windows-x64.zip" -Force
+          Get-Item "LyricsLarper-Windows-x64.zip" | Select-Object Name, Length
+
+      - name: Upload ZIP to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LyricsLarper-Windows-x64.zip
+          generate_release_notes: true

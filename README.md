@@ -14,16 +14,21 @@
 
 ---
 
-## Quick Start (Recommended — 3 Steps)
+## Quick Start (Recommended)
 
-1. **Download:** Click the green **`<> Code`** button above → **`Download ZIP`** (or grab the latest ZIP from [Releases](https://github.com/Leoriodo/LyricsLarper/releases/latest)).
+### Option 1 — Standalone Windows App (No Python Needed)
+1. Go to [Releases](https://github.com/Leoriodo/LyricsLarper/releases/latest) and download **`LyricsLarper-Windows-x64.zip`**.
+2. Extract it anywhere and double-click **`LyricsLarper.exe`**.
+
+### Option 2 — Lightweight Source Install (3 Steps, Supports 1-Click In-App Updates)
+1. **Download:** Click the green **`<> Code`** button above → **`Download ZIP`** (or `Source code (zip)` from [Releases](https://github.com/Leoriodo/LyricsLarper/releases/latest)).
 2. **Extract:** Unzip the folder somewhere permanent on your PC (for example, `Documents\LyricsLarper`).
 3. **Install & Run:** Double-click **`Setup.bat`** inside the folder.
    - Automatically finds (or offers to install) Python 3.11–3.14.
    - Sets up an isolated `.venv` and installs all required packages (takes ~1–2 minutes on the first run).
    - Creates **Start Menu** and **Desktop** shortcuts with the LyricsLarper icon and asks if you want to launch it right away.
 
-> **After setup:** You can launch **LyricsLarper** anytime from your **Desktop** or **Start Menu**, and optionally turn on **Launch at Windows startup** inside **⚙ Settings**.
+> **After setup:** Launch **LyricsLarper** anytime from your **Desktop** or **Start Menu**, and optionally turn on **Launch at Windows startup** inside **⚙ Settings**.
 
 ---
 
@@ -33,7 +38,7 @@
 | :--- | :--- |
 | **Identify playing song** | Press **`Ctrl+Alt+S`** anywhere (or click **Spot**) |
 | **Pause / Resume lyrics** | Press **`Space`** (or click the Play/Pause button) |
-| **Fine-tune lyric timing** | Click **`-0.5s` / `+0.5s`**, or click any lyric line to jump straight to it |
+| **Fine-tune lyric timing** | Click **`-0.5s` / `+0.5s`** (also appears on hover in Overlay Mode), or click any lyric line to jump straight to it |
 | **Compact Gaming Overlay** | Click the **Overlay** icon in the title bar |
 | **Click-Through (Ghost Mode)** | Press **`Ctrl+Alt+T`** (or click the Ghost icon / tray icon to turn off) |
 | **Switch Audio Source** | Click **System ▾** in the top bar to capture **System Audio** or isolate a specific app like `Discord.exe` or `Spotify.exe` |

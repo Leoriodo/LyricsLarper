@@ -293,6 +293,21 @@ QPlainTextEdit#PlainLyricsView {
     font-weight: 600;
 }
 
+QPushButton#OverlayNudgeBtn {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(226, 232, 240, 0.86);
+    border: none;
+    border-radius: 9px;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
+
+QPushButton#OverlayNudgeBtn:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+    color: #FFFFFF;
+}
+
 /* History, Theme & Settings Sub-Panels */
 #PanelHeading {
     color: #FFFFFF;
