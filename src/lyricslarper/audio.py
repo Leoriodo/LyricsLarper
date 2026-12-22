@@ -18,8 +18,9 @@ from .models import AudioSourceMode, CaptureResult
 
 logger = logging.getLogger(__name__)
 
-# Normalized [0.0..1.0] RMS threshold below which audio is treated as silence
-DEFAULT_SILENCE_RMS_THRESHOLD = 0.002
+# Normalized [0.0..1.0] RMS threshold below which audio is treated as silence (-76 dBFS).
+# Digital loopback silence is ~0.0000; keeping this low lets 1-2% volume audio be cleanly boosted in float32.
+DEFAULT_SILENCE_RMS_THRESHOLD = 0.00015
 
 # Popular media/comms apps surfaced at the top of the process picker
 _PRIORITY_AUDIO_APPS = [
@@ -173,6 +174,42 @@ def _create_temp_wav_path() -> str:
     return path
 
 
+def downmix_float32_to_stereo(samples: np.ndarray, channels: int) -> tuple[np.ndarray, int]:
+    """Downmix multi-channel (>2ch surround headset) float32 PCM cleanly to stereo.
+
+    Returns ``(interleaved_float32_1d, out_channels)``.
+    """
+    ch = max(1, int(channels))
+    if samples.size == 0 or ch <= 2:
+        return samples.astype(np.float32, copy=False), ch
+
+    usable = samples.size - (samples.size % ch)
+    if usable <= 0:
+        return np.empty(0, dtype=np.float32), 2
+
+    frames = samples[:usable].astype(np.float32, copy=False).reshape(-1, ch)
+    if ch >= 6:
+        fl = frames[:, 0]
+        fr = frames[:, 1]
+        fc = frames[:, 2] * 0.707
+        bl = frames[:, 4] * 0.707
+        br = frames[:, 5] * 0.707
+        if ch >= 8:
+            sl = frames[:, 6] * 0.707
+            sr = frames[:, 7] * 0.707
+            left = (fl + fc + bl + sl) / 2.2
+            right = (fr + fc + br + sr) / 2.2
+        else:
+            left = (fl + fc + bl) / 1.85
+            right = (fr + fc + br) / 1.85
+    else:
+        left = np.mean(frames[:, 0::2], axis=1)
+        right = np.mean(frames[:, 1::2], axis=1)
+
+    stereo = np.stack((left, right), axis=1).reshape(-1)
+    return stereo.astype(np.float32, copy=False), 2
+
+
 def downmix_int16_to_stereo(pcm_bytes: bytes, channels: int) -> tuple[bytes, int]:
     """Downmix multi-channel (>2ch surround headset) int16 PCM cleanly to 2ch stereo.
 
@@ -190,41 +227,87 @@ def downmix_int16_to_stereo(pcm_bytes: bytes, channels: int) -> tuple[bytes, int
         return b"", 2
 
     samples = np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32)
-    frames = samples.reshape(-1, ch)
-
-    if ch >= 6:
-        # Standard Windows WASAPI surround order: FL, FR, FC, LFE, BL, BR [, SL, SR]
-        fl = frames[:, 0]
-        fr = frames[:, 1]
-        fc = frames[:, 2] * 0.707
-        bl = frames[:, 4] * 0.707
-        br = frames[:, 5] * 0.707
-        if ch >= 8:
-            sl = frames[:, 6] * 0.707
-            sr = frames[:, 7] * 0.707
-            left = (fl + fc + bl + sl) / 2.2
-            right = (fr + fc + br + sr) / 2.2
-        else:
-            left = (fl + fc + bl) / 1.85
-            right = (fr + fc + br) / 1.85
-    else:
-        # Generic even/odd channel blend for 3ch/4ch/5ch devices
-        left = np.mean(frames[:, 0::2], axis=1)
-        right = np.mean(frames[:, 1::2], axis=1)
-
-    stereo = np.stack((left, right), axis=1)
+    stereo, out_ch = downmix_float32_to_stereo(samples, ch)
     clipped = np.clip(stereo, -32768.0, 32767.0).astype(np.int16)
-    return clipped.tobytes(), 2
+    return clipped.tobytes(), out_ch
+
+
+def normalize_float32_to_int16(
+    samples: np.ndarray,
+    channels: int = 2,
+    target_rms: float = 0.16,
+    target_peak: float = 0.90,
+    max_gain_db: float = 54.0,
+) -> tuple[bytes, float, float, float]:
+    """Normalize 32-bit float audio directly before 16-bit WAV quantization.
+
+    Features volume-independent low-level recovery:
+      - Preserves full float32 precision down to ~1% Windows volume (-54 dBFS)
+      - Removes per-channel DC offset before boosting
+      - Uses 99.5th-percentile + RMS targeting with smooth ``tanh`` soft-limiting so a
+        single loud click/notification never squashes a quiet background song
+
+    Returns ``(int16_pcm_bytes, raw_rms, raw_peak, applied_gain_db)``.
+    """
+    if samples.size == 0:
+        return b"", 0.0, 0.0, 0.0
+
+    ch = max(1, int(channels))
+    usable = samples.size - (samples.size % ch)
+    if usable <= 0:
+        return b"", 0.0, 0.0, 0.0
+
+    arr = np.nan_to_num(
+        samples[:usable].astype(np.float32, copy=False),
+        nan=0.0,
+        posinf=1.0,
+        neginf=-1.0,
+    )
+
+    # Remove DC offset per channel so high gain never amplifies static bias
+    if ch > 1:
+        frames = arr.reshape(-1, ch)
+        frames = frames - np.mean(frames, axis=0, keepdims=True)
+        arr = frames.reshape(-1)
+    else:
+        arr = arr - float(np.mean(arr))
+
+    raw_rms = float(np.sqrt(np.mean(arr * arr)))
+    abs_arr = np.abs(arr)
+    raw_peak = float(np.max(abs_arr))
+    if raw_peak <= 1e-6 or raw_rms <= 1e-6:
+        return np.zeros(arr.size, dtype=np.int16).tobytes(), raw_rms, raw_peak, 0.0
+
+    # Use 99.5th percentile instead of absolute max or full RMS so isolated UI/game pings never crush gain
+    p995 = float(np.percentile(abs_arr, 99.5))
+    ref_peak = p995 if p995 > 1e-6 else raw_peak
+
+    max_linear_gain = float(10.0 ** (max_gain_db / 20.0))
+    desired_gain = target_peak / ref_peak
+    # Never attenuate already-loud audio below 1.0 unless soft-limiting clips
+    gain = min(max_linear_gain, max(1.0, desired_gain))
+    gain_db = float(20.0 * np.log10(gain)) if gain > 1.0 else 0.0
+
+    boosted = arr * gain
+    # Smooth soft-limiter above 0.90 so occasional loud transients stay clean without hard clipping
+    knee = 0.90
+    over = np.abs(boosted) > knee
+    if np.any(over):
+        sign = np.sign(boosted[over])
+        excess = (np.abs(boosted[over]) - knee) / (1.0 - knee)
+        boosted[over] = sign * (knee + (1.0 - knee) * np.tanh(excess))
+
+    out_bytes = (np.clip(boosted, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+    return out_bytes, raw_rms, raw_peak, gain_db
 
 
 def normalize_pcm_int16(
     pcm_bytes: bytes,
     target_peak: float = 0.89,
-    max_gain_db: float = 24.0,
+    max_gain_db: float = 54.0,
 ) -> tuple[bytes, float, float, float]:
-    """Remove DC offset and peak-normalize int16 PCM for optimal Shazam fingerprinting.
+    """Remove DC offset and normalize int16 PCM for optimal Shazam/Whisper recognition.
 
-    Especially helpful for quiet Discord music bots (-20 to -30 dBFS).
     Returns ``(normalized_pcm_bytes, raw_rms, raw_peak, applied_gain_db)``.
     """
     if not pcm_bytes:
@@ -235,22 +318,12 @@ def normalize_pcm_int16(
         return b"", 0.0, 0.0, 0.0
 
     samples = np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-    # Remove DC offset so quiet normalization doesn't amplify static bias
-    samples = samples - float(np.mean(samples))
-
-    raw_rms = float(np.sqrt(np.mean(samples * samples)))
-    raw_peak = float(np.max(np.abs(samples)))
-    if raw_peak <= 1e-5:
-        return pcm_bytes[:usable], raw_rms, raw_peak, 0.0
-
-    max_linear_gain = float(10.0 ** (max_gain_db / 20.0))
-    desired_gain = target_peak / raw_peak
-    gain = min(max_linear_gain, max(1.0, desired_gain))
-    gain_db = float(20.0 * np.log10(gain)) if gain > 1.0 else 0.0
-
-    boosted = np.clip(samples * gain, -1.0, 1.0)
-    out_bytes = (boosted * 32767.0).astype(np.int16).tobytes()
-    return out_bytes, raw_rms, raw_peak, gain_db
+    return normalize_float32_to_int16(
+        samples,
+        channels=1,
+        target_peak=target_peak,
+        max_gain_db=max_gain_db,
+    )
 
 
 def _compute_rms_int16(pcm_bytes: bytes) -> float:
@@ -263,11 +336,23 @@ def _compute_rms_int16(pcm_bytes: bytes) -> float:
     return float(np.sqrt(np.mean(samples * samples)))
 
 
-def _rms_to_meter_level(rms: float) -> float:
-    """Map linear RMS [0..1] to a visually responsive meter value [0..1]."""
-    if rms <= 0.0005:
+def _compute_rms_float32(pcm_bytes: bytes) -> float:
+    if not pcm_bytes:
         return 0.0
-    return float(min(1.0, (rms * 5.0) ** 0.6))
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 4)
+    if usable <= 0:
+        return 0.0
+    samples = np.frombuffer(pcm_bytes[:usable], dtype=np.float32)
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+def _rms_to_meter_level(rms: float) -> float:
+    """Map linear RMS [0..1] logarithmically (-64 dBFS .. -6 dBFS) to a responsive meter [0..1]."""
+    if rms <= 1e-4:
+        return 0.0
+    db = float(20.0 * np.log10(max(rms, 1e-6)))
+    # -64 dBFS -> 0.0, -6 dBFS -> 1.0 (stays visibly responsive even at 2-5% system volume)
+    return float(min(1.0, max(0.0, (db + 64.0) / 58.0)))
 
 
 def _write_wav_int16(path: str, pcm_bytes: bytes, channels: int, sample_rate: int) -> None:
@@ -375,7 +460,6 @@ class LiveAudioRecorder:
     def _start_wasapi_loopback(self) -> None:
         import pyaudiowpatch as pyaudio
 
-        self._is_float32 = False
         self.source_used = AudioSourceMode.SYSTEM
         p = pyaudio.PyAudio()
         try:
@@ -383,30 +467,54 @@ class LiveAudioRecorder:
             self._channels = max(1, int(loopback["maxInputChannels"]))
             self._sample_rate = int(round(float(loopback["defaultSampleRate"])))
 
-            def _callback(in_data, _frame_count, _time_info, _status):
-                if in_data:
-                    with self._chunks_lock:
-                        self._chunks.append(in_data)
-                    if self._on_level is not None:
-                        now = time.monotonic()
-                        if now - self._last_level_emit >= 0.06:
-                            self._last_level_emit = now
-                            try:
-                                self._on_level(_rms_to_meter_level(_compute_rms_int16(in_data)))
-                            except Exception:
-                                pass
-                return (None, pyaudio.paContinue)
+            def _make_callback(is_float32: bool):
+                def _callback(in_data, _frame_count, _time_info, _status):
+                    if in_data:
+                        with self._chunks_lock:
+                            self._chunks.append(in_data)
+                        if self._on_level is not None:
+                            now = time.monotonic()
+                            if now - self._last_level_emit >= 0.06:
+                                self._last_level_emit = now
+                                try:
+                                    rms = (
+                                        _compute_rms_float32(in_data)
+                                        if is_float32
+                                        else _compute_rms_int16(in_data)
+                                    )
+                                    self._on_level(_rms_to_meter_level(rms))
+                                except Exception:
+                                    pass
+                    return (None, pyaudio.paContinue)
 
+                return _callback
+
+            # Prefer native 32-bit float WASAPI loopback for distortion-free low-volume capture;
+            # fall back gracefully to 16-bit int only if a driver rejects float32.
             self.capture_started_at = time.monotonic()
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=self._channels,
-                rate=self._sample_rate,
-                frames_per_buffer=1024,
-                input=True,
-                input_device_index=int(loopback["index"]),
-                stream_callback=_callback,
-            )
+            try:
+                self._is_float32 = True
+                stream = p.open(
+                    format=pyaudio.paFloat32,
+                    channels=self._channels,
+                    rate=self._sample_rate,
+                    frames_per_buffer=1024,
+                    input=True,
+                    input_device_index=int(loopback["index"]),
+                    stream_callback=_make_callback(True),
+                )
+            except Exception as exc:
+                logger.debug("WASAPI float32 loopback unavailable (%s); falling back to int16", exc)
+                self._is_float32 = False
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=self._channels,
+                    rate=self._sample_rate,
+                    frames_per_buffer=1024,
+                    input=True,
+                    input_device_index=int(loopback["index"]),
+                    stream_callback=_make_callback(False),
+                )
             stream.start_stream()
             self._pyaudio = p
             self._stream = stream
@@ -443,21 +551,27 @@ class LiveAudioRecorder:
         if self._is_float32:
             usable = len(raw_bytes) - (len(raw_bytes) % 4)
             if usable > 0:
-                flt = np.nan_to_num(
-                    np.frombuffer(raw_bytes[:usable], dtype=np.float32),
-                    nan=0.0,
-                    posinf=1.0,
-                    neginf=-1.0,
-                )
-                int16_bytes = (np.clip(flt, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                flt = np.frombuffer(raw_bytes[:usable], dtype=np.float32)
+                stereo_flt, out_channels = downmix_float32_to_stereo(flt, self._channels)
             else:
-                int16_bytes = b""
-            out_channels = self._channels
+                stereo_flt = np.empty(0, dtype=np.float32)
+                out_channels = min(2, max(1, self._channels))
+            norm_pcm, rms, raw_peak, gain_db = normalize_float32_to_int16(
+                stereo_flt, channels=out_channels
+            )
         else:
             int16_bytes, out_channels = downmix_int16_to_stereo(raw_bytes, self._channels)
+            usable = len(int16_bytes) - (len(int16_bytes) % 2)
+            flt = (
+                np.frombuffer(int16_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+                if usable > 0
+                else np.empty(0, dtype=np.float32)
+            )
+            norm_pcm, rms, raw_peak, gain_db = normalize_float32_to_int16(
+                flt, channels=out_channels
+            )
 
-        norm_pcm, rms, raw_peak, gain_db = normalize_pcm_int16(int16_bytes)
-        is_silent = (not int16_bytes) or (rms < silence_threshold)
+        is_silent = (not norm_pcm) or (rms < silence_threshold)
         audio_sec = (
             len(norm_pcm) / (2.0 * out_channels * self._sample_rate)
             if self._sample_rate > 0 and out_channels > 0

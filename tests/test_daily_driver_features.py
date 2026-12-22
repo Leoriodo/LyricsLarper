@@ -14,8 +14,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from lyricslarper.audio import (
+    DEFAULT_SILENCE_RMS_THRESHOLD,
     downmix_int16_to_stereo,
     list_running_audio_processes,
+    normalize_float32_to_int16,
     normalize_pcm_int16,
 )
 from lyricslarper.lyrics import (
@@ -80,6 +82,26 @@ class TestSurroundDownmix:
         # Output should be cleanly boosted near -1 dBFS (~29000) without clipping and near zero mean
         assert int(np.max(np.abs(norm_samples))) > 25000
         assert abs(float(np.mean(norm_samples))) < 10.0
+
+    def test_float32_normalization_recovers_1_percent_volume_and_ignores_loud_pings(self) -> None:
+        # Simulate 1% Windows volume music (-50 dBFS, ~0.003 peak) in native float32
+        t = np.linspace(0, 1.0, 48000, endpoint=False, dtype=np.float32)
+        quiet_music = (0.003 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        # Inject a loud Discord/UI ping transient on 0.1% of samples (0.95 peak)
+        quiet_music[:40] = 0.95
+
+        out_bytes, raw_rms, raw_peak, gain_db = normalize_float32_to_int16(quiet_music, channels=1)
+        out_i16 = np.frombuffer(out_bytes, dtype=np.int16)
+
+        assert raw_rms > DEFAULT_SILENCE_RMS_THRESHOLD
+        assert raw_peak >= 0.94
+        # Loud ping must NOT squash the quiet music: gain should still exceed +40 dB
+        assert gain_db > 40.0
+        # The quiet music body (after the ping) should now be crisp full-scale (~25,000+)
+        music_body_peak = int(np.max(np.abs(out_i16[100:])))
+        assert music_body_peak > 24000
+        # Soft-limiter keeps output cleanly within int16 range without wraparound
+        assert int(np.max(np.abs(out_i16))) <= 32767
 
 
 class TestLyricsNormalizationAndSearch:
