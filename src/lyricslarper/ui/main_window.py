@@ -728,26 +728,24 @@ class SmtcResolveWorker(QThread):
             provider="SMTC",
         )
 
-        # Fetch synced lyrics (cache -> LRCLIB) and SMTC cover art in parallel
+        # Fast pass (<0.7s): check local cache + LRCLIB and SMTC cover art in parallel.
+        # Avoids slow 8-10s syncedlyrics/lyrics.ovh timeouts before deciding whether audio fallback is needed.
+        fetcher = LyricsFetcher()
         lyrics = LyricsResult(source="none")
         art_bytes = b""
         with ThreadPoolExecutor(max_workers=2) as pool:
-            lyrics_fut = pool.submit(LyricsFetcher().fetch, track, True)
+            lyrics_fut = pool.submit(fetcher.fetch_fast_lrclib, track, True)
             thumb_fut = pool.submit(read_smtc_thumbnail_bytes, app_id)
             try:
                 lyrics = lyrics_fut.result()
             except Exception as exc:
-                logger.debug("SMTC lyrics fetch failed: %s", exc)
+                logger.debug("SMTC fast LRCLIB fetch failed: %s", exc)
             try:
                 art_bytes = thumb_fut.result()
             except Exception:
                 art_bytes = b""
 
         if self._cancel_event.is_set():
-            return
-
-        if not lyrics.is_synced:
-            self.fallback_to_audio.emit("No synced lyrics for SMTC metadata")
             return
 
         # Re-read the freshest SMTC timeline right before locking sync
@@ -763,8 +761,8 @@ class SmtcResolveWorker(QThread):
             self.fallback_to_audio.emit("SMTC session has no live timeline")
             return
 
-        # Duration mismatch guard: catches YouTube music videos with long non-music intros/outros
         smtc_end = float(active_info.end_sec or 0.0)
+        # Duration mismatch guard: catches YouTube music videos with long non-music intros/outros
         if smtc_end > 0.0 and track.duration_sec and abs(smtc_end - track.duration_sec) > 8.0:
             logger.info(
                 "SMTC duration mismatch (player=%.1fs vs studio=%.1fs) for %s — falling back to audio",
@@ -774,6 +772,35 @@ class SmtcResolveWorker(QThread):
             )
             self.fallback_to_audio.emit("Video/studio duration differs — audio syncing")
             return
+
+        if not lyrics.has_lyrics and not lyrics.instrumental:
+            # If SMTC has structured music-service metadata (album + duration), we ALREADY know
+            # the exact song — don't waste 15s+ re-identifying the same track via Shazam + LRCLIB!
+            if bool(self._info.album) and smtc_end > 0.0:
+                extra = fetcher._fetch_from_syncedlyrics(track)
+                if self._cancel_event.is_set():
+                    return
+                if extra and extra.has_lyrics:
+                    lyrics = extra
+                else:
+                    logger.info(
+                        "SMTC track confirmed (%s) with no lyrics available (0 Shazam calls)",
+                        track.display_name,
+                    )
+            else:
+                # Generic browser video (no album tag) with no LRCLIB hit -> fast audio fallback
+                self.fallback_to_audio.emit("No LRCLIB match for untagged SMTC video")
+                return
+
+        # Refresh timeline once more if syncedlyrics ran so playback position stays accurate
+        if not lyrics.is_synced:
+            fresh2 = self._observer.get_session_by_id(app_id)
+            if fresh2 is not None and is_same_smtc_track(fresh2.title, fresh2.artist, raw_title, raw_artist):
+                now_mono = time.monotonic()
+                refreshed_pos = fresh2.estimated_pos_now(now_mono)
+                if refreshed_pos is not None:
+                    live_pos = refreshed_pos
+                    active_info = fresh2
 
         if track.duration_sec is None and smtc_end > 0.0:
             track.duration_sec = smtc_end

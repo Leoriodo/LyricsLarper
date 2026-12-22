@@ -367,6 +367,25 @@ class LyricsFetcher:
                 pass
             self._shared_lrclib_client = None
 
+    def fetch_fast_lrclib(self, track: TrackInfo, use_cache: bool = True) -> LyricsResult:
+        """Fast lookup using only local cache + LRCLIB (skips slow syncedlyrics/lyrics.ovh)."""
+        cache = self._cache if self._cache is not None else (get_shared_lyrics_cache() if use_cache else None)
+        if use_cache and cache is not None and track.title:
+            cached = cache.get(track.title, track.artist)
+            if cached is not None:
+                cached_res, cached_dur = cached
+                if track.duration_sec is None and cached_dur is not None:
+                    track.duration_sec = cached_dur
+                logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
+                return cached_res
+
+        lrclib_result = self._fetch_from_lrclib(track)
+        if lrclib_result and (lrclib_result.has_lyrics or lrclib_result.instrumental):
+            if use_cache and cache is not None:
+                cache.put(track.title, track.artist, lrclib_result, duration_sec=track.duration_sec)
+            return lrclib_result
+        return LyricsResult(source="none")
+
     def fetch(self, track: TrackInfo, use_cache: bool = True) -> LyricsResult:
         """Fetch lyrics via local cache -> LRCLIB -> syncedlyrics -> Shazam embedded -> lyrics.ovh."""
         cache = self._cache if self._cache is not None else (get_shared_lyrics_cache() if use_cache else None)
@@ -609,7 +628,7 @@ class LyricsFetcher:
         try:
             with httpx.Client(
                 headers=self._headers,
-                timeout=min(5.0, self.timeout),
+                timeout=min(2.5, self.timeout),
                 follow_redirects=True,
             ) as client:
                 resp = client.get(url)
