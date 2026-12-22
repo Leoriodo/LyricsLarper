@@ -37,7 +37,8 @@ jobs:
         shell: pwsh
         run: |
           python -c "import sys; from pathlib import Path; sys.path.insert(0, 'src'); from lyricslarper.shortcuts import generate_app_icon; p = generate_app_icon(Path('build/lyricslarper.ico'), force=True); print('Icon ready:', p, p.stat().st_size)"
-          python -c "from pathlib import Path; Path('build/exe_entry.py').write_text('from lyricslarper.launcher import main\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n', encoding='utf-8')"
+          'from lyricslarper.launcher import main', '', 'if __name__ == "__main__":', '    raise SystemExit(main())' | Set-Content -Path "build/exe_entry.py" -Encoding UTF8
+          Get-Content "build/exe_entry.py"
 
       - name: Build standalone Windows executable (PyInstaller)
         shell: pwsh
