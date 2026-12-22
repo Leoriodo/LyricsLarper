@@ -481,3 +481,20 @@ def test_shazam_budget_skips_4s_early_probe_after_two_recent_calls() -> None:
         assert should_skip_early_shazam_probe() is True
     finally:
         reset_shazam_cooldown()
+
+
+def test_whisper_idle_unload_frees_cache_and_respects_active_users() -> None:
+    import lyricslarper.vocal_fallback as vf
+
+    vf.unload_whisper_models("test-reset")
+    vf._MODEL_CACHE["small"] = object()
+    vf._MODEL_ACTIVE_USERS = 1
+    try:
+        # Must NOT unload while a transcription is actively running
+        assert vf.unload_whisper_models("busy-check") == 0
+        assert "small" in vf._MODEL_CACHE
+    finally:
+        vf._MODEL_ACTIVE_USERS = 0
+
+    assert vf.unload_whisper_models("idle-check") == 1
+    assert vf._MODEL_CACHE == {}

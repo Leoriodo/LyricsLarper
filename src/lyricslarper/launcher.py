@@ -12,6 +12,10 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
+# Cap OpenBLAS/OMP thread pools before numpy loads (~700 MB less private commit & ~20 fewer idle threads)
+for _env_key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_key, "2")
+
 from . import (
     APP_NAME,
     APP_VERSION,

@@ -2463,6 +2463,12 @@ class MainWindow(QWidget):
             self._toast_banner.close()
         if self._tray is not None:
             self._tray.hide()
+        try:
+            from ..vocal_fallback import unload_whisper_models
+
+            unload_whisper_models("shutdown")
+        except Exception:
+            pass
         destroy_hicons(self._win32_hicons)
         self._win32_hicons = (0, 0)
 

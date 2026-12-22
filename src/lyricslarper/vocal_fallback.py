@@ -8,10 +8,13 @@ aligns the transcribed phrase against LRCLIB timestamps to auto-sync the live ka
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import importlib.util
 import logging
 import math
 import re
+import sys
 import threading
 import time
 import unicodedata
@@ -125,6 +128,56 @@ def _is_variant_title(title: str) -> bool:
 
 _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[str, Any] = {}
+_MODEL_ACTIVE_USERS = 0
+_MODEL_UNLOAD_TIMER: Optional[threading.Timer] = None
+WHISPER_IDLE_UNLOAD_SEC = 30.0
+
+
+def _trim_process_working_set() -> None:
+    """Hint Windows to reclaim freed pages after unloading the local Whisper model."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetProcessWorkingSetSize(
+            ctypes.c_void_p(-1),
+            ctypes.c_size_t(-1),
+            ctypes.c_size_t(-1),
+        )
+    except Exception:
+        pass
+
+
+def unload_whisper_models(reason: str = "idle") -> int:
+    """Release cached local Whisper model(s) from RAM and return how many were freed."""
+    global _MODEL_UNLOAD_TIMER
+    with _MODEL_LOCK:
+        if _MODEL_UNLOAD_TIMER is not None:
+            _MODEL_UNLOAD_TIMER.cancel()
+            _MODEL_UNLOAD_TIMER = None
+        if _MODEL_ACTIVE_USERS > 0 or not _MODEL_CACHE:
+            return 0
+        freed = len(_MODEL_CACHE)
+        _MODEL_CACHE.clear()
+    gc.collect()
+    _trim_process_working_set()
+    logger.info("Unloaded %d cached Whisper model(s) (%s) to free RAM", freed, reason)
+    return freed
+
+
+def _schedule_whisper_unload(delay_sec: float = WHISPER_IDLE_UNLOAD_SEC) -> None:
+    """Schedule automatic Whisper RAM release after ``delay_sec`` of inactivity."""
+    global _MODEL_UNLOAD_TIMER
+    with _MODEL_LOCK:
+        if _MODEL_UNLOAD_TIMER is not None:
+            _MODEL_UNLOAD_TIMER.cancel()
+            _MODEL_UNLOAD_TIMER = None
+        if not _MODEL_CACHE or _MODEL_ACTIVE_USERS > 0:
+            return
+        timer = threading.Timer(max(1.0, float(delay_sec)), unload_whisper_models, args=("idle",))
+        timer.daemon = True
+        timer.name = "Whisper-IdleUnload"
+        _MODEL_UNLOAD_TIMER = timer
+        timer.start()
 
 
 @dataclass(frozen=True)
@@ -388,6 +441,7 @@ def _get_whisper_model(
                     size,
                     device="cpu",
                     compute_type="int8",
+                    cpu_threads=4,
                     download_root=str(model_dir),
                     local_files_only=True,
                 )
@@ -412,6 +466,7 @@ def _get_whisper_model(
             local_path,
             device="cpu",
             compute_type="int8",
+            cpu_threads=4,
             local_files_only=True,
         )
         _MODEL_CACHE[size] = model
@@ -436,87 +491,99 @@ def transcribe_vocals(
     if audio_16k.size < 8000:  # < 0.5s
         return []
 
-    model = _get_whisper_model(
-        model_size=model_size,
-        on_stage=on_stage,
-        on_download_progress=on_download_progress,
-    )
-    if cancel_event is not None and cancel_event.is_set():
-        return []
+    global _MODEL_ACTIVE_USERS, _MODEL_UNLOAD_TIMER
+    with _MODEL_LOCK:
+        _MODEL_ACTIVE_USERS += 1
+        if _MODEL_UNLOAD_TIMER is not None:
+            _MODEL_UNLOAD_TIMER.cancel()
+            _MODEL_UNLOAD_TIMER = None
 
-    if on_stage is not None:
-        on_stage("Listening to vocals (free local AI)...")
-
-    clip_duration = audio_16k.size / 16000.0
-    segments_iter, info = model.transcribe(
-        audio_16k,
-        beam_size=5,
-        vad_filter=False,  # Crucial: Silero VAD filters out singing with backing music
-        word_timestamps=True,  # Gives per-word confidence so misheard words can be dropped!
-        condition_on_previous_text=False,
-        no_speech_threshold=0.80,
-        compression_ratio_threshold=2.0,
-        log_prob_threshold=None,  # Singing over music often has avg_logprob around -1.0 to -1.4
-        repetition_penalty=1.15,
-        temperature=0.0,
-    )
-
-    lang = str(getattr(info, "language", "?") or "?")
-    lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-    if lang_prob < 0.40:
-        logger.info(
-            "Vocal AI skipped low-confidence audio (lang=%s, prob=%.2f < 0.40)",
-            lang,
-            lang_prob,
+    try:
+        model = _get_whisper_model(
+            model_size=model_size,
+            on_stage=on_stage,
+            on_download_progress=on_download_progress,
         )
-        return []
-
-    out: list[TranscriptSegment] = []
-    seen_texts: set[str] = set()
-    for seg in segments_iter:
         if cancel_event is not None and cancel_event.is_set():
             return []
-        start = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
-        if start > clip_duration + 0.5:
-            break
-        text = str(getattr(seg, "text", "") or "").strip()
-        no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
-        avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
-        if no_speech > 0.85 or avg_logprob < -1.65 or _is_hallucination(text):
-            continue
-        norm_seg = normalize_lyrics_text(text)
-        # Skip identical back-to-back looping segments (e.g. "1 tbc" every 2s)
-        if norm_seg in seen_texts and len(norm_seg.split()) <= 3:
-            continue
-        seen_texts.add(norm_seg)
 
-        raw_words = getattr(seg, "words", None) or []
-        word_tokens: list[WordToken] = []
-        for w in raw_words:
-            w_text = str(getattr(w, "word", "") or "").strip()
-            if not w_text:
-                continue
-            w_prob = float(getattr(w, "probability", 1.0) or 0.0)
-            w_start = max(0.0, float(getattr(w, "start", start) or start))
-            word_tokens.append(WordToken(word=w_text, probability=w_prob, start_sec=w_start))
+        if on_stage is not None:
+            on_stage("Listening to vocals (free local AI)...")
 
-        end = min(clip_duration, max(start, float(getattr(seg, "end", start) or start)))
-        out.append(
-            TranscriptSegment(
-                start_sec=start,
-                end_sec=end,
-                text=text,
-                words=tuple(word_tokens),
-            )
+        clip_duration = audio_16k.size / 16000.0
+        segments_iter, info = model.transcribe(
+            audio_16k,
+            beam_size=5,
+            vad_filter=False,  # Crucial: Silero VAD filters out singing with backing music
+            word_timestamps=True,  # Gives per-word confidence so misheard words can be dropped!
+            condition_on_previous_text=False,
+            no_speech_threshold=0.80,
+            compression_ratio_threshold=2.0,
+            log_prob_threshold=None,  # Singing over music often has avg_logprob around -1.0 to -1.4
+            repetition_penalty=1.15,
+            temperature=0.0,
         )
 
-    logger.info(
-        "Vocal AI transcribed (%s, prob=%.2f): %s",
-        lang,
-        lang_prob,
-        " | ".join(f"[{s.start_sec:.1f}s] {s.text}" for s in out) or "(none)",
-    )
-    return out
+        lang = str(getattr(info, "language", "?") or "?")
+        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+        if lang_prob < 0.40:
+            logger.info(
+                "Vocal AI skipped low-confidence audio (lang=%s, prob=%.2f < 0.40)",
+                lang,
+                lang_prob,
+            )
+            return []
+
+        out: list[TranscriptSegment] = []
+        seen_texts: set[str] = set()
+        for seg in segments_iter:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            start = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+            if start > clip_duration + 0.5:
+                break
+            text = str(getattr(seg, "text", "") or "").strip()
+            no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+            if no_speech > 0.85 or avg_logprob < -1.65 or _is_hallucination(text):
+                continue
+            norm_seg = normalize_lyrics_text(text)
+            # Skip identical back-to-back looping segments (e.g. "1 tbc" every 2s)
+            if norm_seg in seen_texts and len(norm_seg.split()) <= 3:
+                continue
+            seen_texts.add(norm_seg)
+
+            raw_words = getattr(seg, "words", None) or []
+            word_tokens: list[WordToken] = []
+            for w in raw_words:
+                w_text = str(getattr(w, "word", "") or "").strip()
+                if not w_text:
+                    continue
+                w_prob = float(getattr(w, "probability", 1.0) or 0.0)
+                w_start = max(0.0, float(getattr(w, "start", start) or start))
+                word_tokens.append(WordToken(word=w_text, probability=w_prob, start_sec=w_start))
+
+            end = min(clip_duration, max(start, float(getattr(seg, "end", start) or start)))
+            out.append(
+                TranscriptSegment(
+                    start_sec=start,
+                    end_sec=end,
+                    text=text,
+                    words=tuple(word_tokens),
+                )
+            )
+
+        logger.info(
+            "Vocal AI transcribed (%s, prob=%.2f): %s",
+            lang,
+            lang_prob,
+            " | ".join(f"[{s.start_sec:.1f}s] {s.text}" for s in out) or "(none)",
+        )
+        return out
+    finally:
+        with _MODEL_LOCK:
+            _MODEL_ACTIVE_USERS = max(0, _MODEL_ACTIVE_USERS - 1)
+        _schedule_whisper_unload()
 
 
 def parse_genius_search_response(
