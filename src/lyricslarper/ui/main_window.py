@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 from typing import Optional
@@ -94,10 +95,12 @@ from ..models import (
     format_timestamp,
 )
 from ..notifier import SongNotifier
+from ..nudge_store import NudgeStore
 from ..recognizer import (
     RecognitionConfig,
     ShazamRateLimitError,
     fetch_cover_art_url,
+    recognize_wav,
     recognize_with_fallback,
 )
 from ..settings import AppSettings, SettingsStore, clamp_rect_to_screens
@@ -109,6 +112,7 @@ from .lyrics_picker_panel import LyricsPickerPanel
 from .lyrics_widget import LyricLineLabel, LyricsWidget
 from .settings_panel import SettingsPanel
 from .theme_panel import ThemePanel
+from .toast_banner import ToastBanner, is_windows_dnd_active
 from .win32_window import (
     DEFAULT_RESIZE_BORDER_DIP,
     HTCAPTION,
@@ -487,29 +491,63 @@ class IdentifyWorker(QThread):
                 process_name=self._process_name,
                 on_level=self.level_changed.emit,
             ) as recorder:
-                if not recorder.wait_until_elapsed(self._duration_sec, self._cancel_event):
-                    return
+                early_sec = 4.0
+                # Stage 1 (Progressive Early-Exit): if target capture >= 6.0s, test Shazam at 4.0s
+                # while keeping the audio stream running uninterrupted. Clean YouTube/Spotify tracks
+                # match in ~4.5s total instead of always waiting the full 8s!
+                if self._duration_sec >= 6.0:
+                    if not recorder.wait_until_elapsed(early_sec, self._cancel_event):
+                        return
+                    early_snap = recorder.snapshot_wav()
+                    try:
+                        if not early_snap.is_silent:
+                            self.stage_changed.emit("Quick-checking Shazam (4s)...")
+                            try:
+                                early_track = recognize_wav(
+                                    early_snap.wav_path,
+                                    cancel_event=self._cancel_event,
+                                    timeout_sec=5.5,
+                                )
+                            except ShazamRateLimitError:
+                                early_track = None
+                            if early_track is not None:
+                                track = early_track
+                                matched_started_at = early_snap.capture_started_at
+                                matched_note = early_snap.status_note
+                                matched_source = early_snap.source_used.value
+                    finally:
+                        cleanup_wav_file(early_snap.wav_path)
 
-                snap = recorder.snapshot_wav()
-                try:
-                    if snap.is_silent:
-                        note = snap.status_note or "Play music on your active output device and try again."
-                        self.failed.emit("No audio detected", note)
+                # Stage 2: If early check missed (or duration < 6s), finish full uninterrupted buffer
+                # and run full Shazam + Vocal AI fallback.
+                if track is None:
+                    if self._cancel_event.is_set():
+                        return
+                    if self._duration_sec >= 6.0:
+                        self.stage_changed.emit(f"Listening deeper ({source_label})...")
+                    if not recorder.wait_until_elapsed(self._duration_sec, self._cancel_event):
                         return
 
-                    track, pre_lyrics = recognize_with_fallback(
-                        snap.wav_path,
-                        config=self._recognition_config,
-                        cancel_event=self._cancel_event,
-                        on_stage=self.stage_changed.emit,
-                        on_download_progress=self.download_progress.emit,
-                        timeout_sec=8.0,
-                    )
-                    matched_started_at = snap.capture_started_at
-                    matched_note = snap.status_note
-                    matched_source = snap.source_used.value
-                finally:
-                    cleanup_wav_file(snap.wav_path)
+                    snap = recorder.snapshot_wav()
+                    try:
+                        if snap.is_silent:
+                            note = snap.status_note or "Play music on your active output device and try again."
+                            self.failed.emit("No audio detected", note)
+                            return
+
+                        track, pre_lyrics = recognize_with_fallback(
+                            snap.wav_path,
+                            config=self._recognition_config,
+                            cancel_event=self._cancel_event,
+                            on_stage=self.stage_changed.emit,
+                            on_download_progress=self.download_progress.emit,
+                            timeout_sec=8.0,
+                        )
+                        matched_started_at = snap.capture_started_at
+                        matched_note = snap.status_note
+                        matched_source = snap.source_used.value
+                    finally:
+                        cleanup_wav_file(snap.wav_path)
 
             if self._cancel_event.is_set():
                 return
@@ -530,27 +568,39 @@ class IdentifyWorker(QThread):
                 matched_source,
             )
 
-            # Fetch cover art (falling back to iTunes Search API if needed)
+            # Fetch cover art AND synced lyrics in parallel so lyrics never wait on art downloads
             if pre_lyrics is None:
                 self.stage_changed.emit("Fetching synced lyrics...")
-            art_bytes = b""
-            art_url = track.cover_art_url
-            if not art_url and not self._cancel_event.is_set():
-                art_url = fetch_cover_art_url(track.title, track.artist)
-                if art_url:
-                    track.cover_art_url = art_url
-            if art_url:
-                downloaded = self._download_cover_art(art_url)
-                if downloaded and not self._cancel_event.is_set():
-                    art_bytes = downloaded
-                    self.cover_art_loaded.emit(downloaded)
+
+            def _fetch_art() -> bytes:
+                art_url = track.cover_art_url
+                if not art_url and not self._cancel_event.is_set():
+                    art_url = fetch_cover_art_url(track.title, track.artist)
+                    if art_url:
+                        track.cover_art_url = art_url
+                if art_url and not self._cancel_event.is_set():
+                    return self._download_cover_art(art_url) or b""
+                return b""
+
+            def _fetch_lyrics() -> LyricsResult:
+                if pre_lyrics is not None:
+                    return pre_lyrics
+                return LyricsFetcher().fetch(track)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                art_fut = pool.submit(_fetch_art)
+                lyr_fut = pool.submit(_fetch_lyrics)
+
+                lyrics = lyr_fut.result()
+                if not self._cancel_event.is_set():
+                    self.lyrics_loaded.emit(lyrics)
+
+                art_bytes = art_fut.result()
+                if art_bytes and not self._cancel_event.is_set():
+                    self.cover_art_loaded.emit(art_bytes)
 
             if not self._cancel_event.is_set():
                 self.toast_ready.emit(track, art_bytes)
-
-            lyrics = pre_lyrics if pre_lyrics is not None else LyricsFetcher().fetch(track)
-            if not self._cancel_event.is_set():
-                self.lyrics_loaded.emit(lyrics)
 
         except ShazamRateLimitError as exc:
             self.failed.emit("Shazam rate-limited", str(exc))
@@ -635,6 +685,7 @@ class MainWindow(QWidget):
         self._settings_store = SettingsStore(path=settings_path)
         self._settings: AppSettings = self._settings_store.load()
         self._history_store = HistoryStore(path=history_path)
+        self._nudge_store = NudgeStore()
         self._theme_store = ThemeStore(path=theme_path)
         self._theme_config: ThemeConfig = self._theme_store.load()
         self._base_qss: str = ""
@@ -1262,6 +1313,8 @@ class MainWindow(QWidget):
     def _setup_notifier(self) -> None:
         self._notifier = SongNotifier(self)
         self._notifier.open_lyrics_requested.connect(self.restore_and_focus)
+        self._toast_banner = ToastBanner()
+        self._toast_banner.open_lyrics_requested.connect(self.restore_and_focus)
 
     def _setup_tray(self) -> None:
         self._idle_icon = create_tray_icon(listening=False)
@@ -2056,6 +2109,9 @@ class MainWindow(QWidget):
             self._lyrics_picker_panel.shutdown()
         if hasattr(self, "_settings_panel"):
             self._settings_panel.shutdown()
+        if hasattr(self, "_toast_banner") and self._toast_banner is not None:
+            self._toast_banner.hide()
+            self._toast_banner.close()
         if self._tray is not None:
             self._tray.hide()
         destroy_hicons(self._win32_hicons)
@@ -2272,6 +2328,8 @@ class MainWindow(QWidget):
             btn.set_accent_color(cfg.accent_color)
         self._lyrics_widget.set_theme_style(cfg.accent_color, cfg.lyric_font_size)
         self._theme_panel.set_config(cfg)
+        if hasattr(self, "_toast_banner") and self._toast_banner is not None:
+            self._toast_banner.set_theme(cfg.accent_color, cfg.preset_obj.base_rgb)
 
         if cfg.dynamic_cover_tint and self._last_cover_colors is not None:
             c1, c2 = self._last_cover_colors
@@ -2340,7 +2398,7 @@ class MainWindow(QWidget):
     ) -> None:
         self._current_track = track
         self._capture_started_at = capture_started_at
-        self._user_nudge_sec = 0.0
+        self._user_nudge_sec = self._nudge_store.get(track)
         self._is_paused = False
         self._update_pause_button()
 
@@ -2366,13 +2424,41 @@ class MainWindow(QWidget):
             self._sync_timer.start()
 
     def _on_toast_ready(self, track: TrackInfo, art_bytes: bytes) -> None:
-        # Show silent Windows toast with cover art thumbnail if minimized or hidden to tray
-        if not self.isVisible() or self.isMinimized():
-            self._notifier.notify_track(
-                track,
-                tray_icon=self._tray,
-                cover_art_bytes=art_bytes or None,
+        # Never show toast banners while Compact Overlay Mode is already visible on top
+        if self._overlay_mode and self.isVisible():
+            return
+
+        is_hidden = not self.isVisible() or self.isMinimized()
+        is_covered = (
+            self.isVisible()
+            and not self.isMinimized()
+            and not self.isActiveWindow()
+            and not self._always_on_top
+        )
+        if not is_hidden and not is_covered:
+            return
+
+        def _show_in_app_banner() -> None:
+            pix = (
+                create_rounded_pixmap(art_bytes, size=54, radius=12)
+                if art_bytes
+                else render_app_badge_pixmap(54, listening=False, radius=12)
             )
+            self._toast_banner.show_track(track, cover_pixmap=pix)
+
+        # If Windows Focus Assist / Do Not Disturb is active (e.g., borderless game open)
+        # or LyricsLarper is simply covered behind another app, show our non-focus-stealing banner.
+        if is_windows_dnd_active() or is_covered:
+            _show_in_app_banner()
+            return
+
+        ok = self._notifier.notify_track(
+            track,
+            tray_icon=self._tray,
+            cover_art_bytes=art_bytes or None,
+        )
+        if not ok:
+            _show_in_app_banner()
 
     def _on_cover_art_loaded(self, image_bytes: bytes) -> None:
         pix = create_rounded_pixmap(image_bytes, size=56, radius=14)
@@ -2646,6 +2732,8 @@ class MainWindow(QWidget):
             self._lyrics_widget.update_time(self._paused_at_time)
             return
         self._user_nudge_sec = round(self._user_nudge_sec + delta_sec, 2)
+        if not self._demo_mode:
+            self._nudge_store.set(self._current_track, self._user_nudge_sec)
         self._update_offset_badge()
         self._on_sync_tick()
 
@@ -2653,6 +2741,8 @@ class MainWindow(QWidget):
         if self._current_track is None:
             return
         self._user_nudge_sec = 0.0
+        if not self._demo_mode:
+            self._nudge_store.set(self._current_track, 0.0)
         self._update_offset_badge()
         if not self._is_paused:
             self._on_sync_tick()

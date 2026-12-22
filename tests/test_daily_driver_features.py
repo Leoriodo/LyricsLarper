@@ -21,7 +21,9 @@ from lyricslarper.audio import (
     normalize_pcm_int16,
 )
 from lyricslarper.lyrics import (
+    LyricsCache,
     LyricsCandidate,
+    LyricsFetcher,
     build_music_search_urls,
     clean_artist_name,
     clean_track_title,
@@ -32,6 +34,7 @@ from lyricslarper.media_sync import (
     smtc_matches_track,
 )
 from lyricslarper.models import LyricLine, LyricsResult, TrackInfo
+from lyricslarper.nudge_store import NudgeStore
 from lyricslarper.settings import AppSettings, SettingsStore, clamp_rect_to_screens
 from lyricslarper.shortcuts import generate_app_icon
 
@@ -262,3 +265,49 @@ class TestSmtcSeekTracking:
 
         # Scrubbing timeline while paused -> detected immediately
         assert detect_smtc_seek_delta(30.0, 120.0, dt_sec=0.5, prev_playing=False, curr_playing=False) == 90.0
+
+
+class TestCollabCleaningCacheAndNudgeStore:
+    def test_clean_artist_name_strips_parenthetical_ft_before_comma_split(self) -> None:
+        assert (
+            clean_artist_name("godtearz (SPAIN) (Ft. Bgsti, FRRER & Yvng Ceder)")
+            == "godtearz (SPAIN)"
+        )
+        assert (
+            clean_artist_name("Babo, Monoplug, DJ Miguel Soria (Ft. Big Man, Campa Valdez)")
+            == "Babo"
+        )
+        assert clean_artist_name("Simon & Garfunkel") == "Simon & Garfunkel"
+
+    def test_lyrics_cache_round_trip_and_fetcher_hit(self, tmp_path: Path) -> None:
+        cache = LyricsCache(path=tmp_path / "lyrics_cache.json", max_entries=50)
+        res = LyricsResult(
+            synced_lines=[LyricLine(1.5, "Hello world"), LyricLine(4.0, "Second line")],
+            source="LRCLIB",
+        )
+        cache.put("Promise (Remastered)", "Laufey feat. Orchestra", res, duration_sec=234.0)
+
+        # Reload from disk in a fresh instance and verify normalized key match
+        cache2 = LyricsCache(path=tmp_path / "lyrics_cache.json", max_entries=50)
+        track = TrackInfo(title="Promise", artist="Laufey")
+        fetcher = LyricsFetcher(cache=cache2)
+        fetched = fetcher.fetch(track, use_cache=True)
+        assert fetched.is_synced is True
+        assert fetched.synced_lines[0].text == "Hello world"
+        assert track.duration_sec == 234.0
+
+    def test_nudge_store_persists_restores_and_clears_on_reset(self, tmp_path: Path) -> None:
+        store = NudgeStore(path=tmp_path / "nudges.json")
+        t1 = TrackInfo(title="Luv (Sic) (2023 Remaster)", artist="Shing02 feat. Nujabes")
+        t1_clean = TrackInfo(title="Luv (Sic)", artist="Shing02")
+
+        assert store.get(t1) == 0.0
+        store.set(t1, -1.5)
+
+        store2 = NudgeStore(path=tmp_path / "nudges.json")
+        assert store2.get(t1_clean) == -1.5
+
+        # Resetting to 0.0 removes entry cleanly
+        store2.set(t1_clean, 0.0)
+        store3 = NudgeStore(path=tmp_path / "nudges.json")
+        assert store3.get(t1) == 0.0

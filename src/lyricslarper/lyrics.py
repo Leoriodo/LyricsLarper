@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, quote_plus
 
 import httpx
 
 from . import APP_USER_AGENT
+from .history import get_app_data_dir
 from .models import LyricLine, LyricsResult, TrackInfo, format_timestamp
 
 logger = logging.getLogger(__name__)
@@ -59,15 +65,142 @@ def clean_track_title(title: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned) or (title or "").strip()
 
 
+_ARTIST_PAREN_FEAT_RE = re.compile(
+    r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\b[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+
+
 def clean_artist_name(artist: str) -> str:
-    """Return the primary artist name by stripping trailing '&', 'feat.', or ', ' collaborations."""
+    """Return the primary artist name by stripping '(Ft. ...)', 'feat.', and comma collabs."""
     cleaned = (artist or "").strip()
     if not cleaned:
         return ""
+    # Strip parenthetical '(Ft. A, B & C)' BEFORE splitting on commas so we never leave
+    # dangling unclosed parentheses like 'Artist (Ft. A' in LRCLIB queries.
+    cleaned = _ARTIST_PAREN_FEAT_RE.sub("", cleaned).strip()
     cleaned = _INLINE_FEAT_RE.sub("", cleaned).strip()
-    # Keep full band names like "Simon & Garfunkel", but strip explicit "feat."/"x" splits
+    # Keep full band names like "Simon & Garfunkel", but take the lead artist on comma splits
     cleaned = re.split(r"\s*[,;]\s*", cleaned, maxsplit=1)[0].strip()
+    # Clean any stray unclosed trailing bracket if upstream metadata was truncated
+    cleaned = re.sub(r"\s*[\(\[]\s*$", "", cleaned).strip()
     return cleaned or (artist or "").strip()
+
+
+class LyricsCache:
+    """Lightweight JSON disk cache for fetched lyrics so repeat songs load instantly."""
+
+    _TTL_SEC = 30 * 24 * 3600  # 30 days
+
+    def __init__(
+        self,
+        path: Optional[Path] = None,
+        max_entries: int = 250,
+    ) -> None:
+        self._path = path if path is not None else (get_app_data_dir() / "cache" / "lyrics_cache.json")
+        self._max_entries = max(20, int(max_entries))
+        self._lock = threading.Lock()
+        self._data: Optional[dict[str, dict[str, Any]]] = None
+
+    @staticmethod
+    def make_key(title: str, artist: str) -> str:
+        t = clean_track_title(title).lower().strip()
+        a = clean_artist_name(artist).lower().strip()
+        return f"{a}||{t}"
+
+    def _ensure_loaded(self) -> dict[str, dict[str, Any]]:
+        if self._data is not None:
+            return self._data
+        if not self._path.exists():
+            self._data = {}
+            return self._data
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._data = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+            else:
+                self._data = {}
+        except Exception as exc:
+            logger.debug("Lyrics cache read skipped: %s", exc)
+            self._data = {}
+        return self._data
+
+    def get(self, title: str, artist: str) -> Optional[tuple[LyricsResult, Optional[float]]]:
+        key = self.make_key(title, artist)
+        if not key or key.endswith("||"):
+            return None
+        with self._lock:
+            store = self._ensure_loaded()
+            entry = store.get(key)
+            if not entry:
+                return None
+            saved_at = float(entry.get("ts") or 0.0)
+            if time.time() - saved_at > self._TTL_SEC:
+                store.pop(key, None)
+                return None
+            entry["ts"] = time.time()
+            raw_lines = entry.get("synced_lines") or []
+            synced_lines = [
+                LyricLine(time_sec=float(item[0]), text=str(item[1]))
+                for item in raw_lines
+                if isinstance(item, (list, tuple)) and len(item) >= 2
+            ]
+            result = LyricsResult(
+                synced_lines=synced_lines,
+                plain_lyrics=str(entry.get("plain_lyrics") or ""),
+                source=str(entry.get("source") or "LRCLIB"),
+                instrumental=bool(entry.get("instrumental", False)),
+            )
+            dur = entry.get("duration_sec")
+            duration_sec = float(dur) if isinstance(dur, (int, float)) else None
+            return (result, duration_sec)
+
+    def put(
+        self,
+        title: str,
+        artist: str,
+        result: LyricsResult,
+        duration_sec: Optional[float] = None,
+    ) -> None:
+        if not result.has_lyrics and not result.instrumental:
+            return
+        key = self.make_key(title, artist)
+        if not key or key.endswith("||"):
+            return
+        with self._lock:
+            store = self._ensure_loaded()
+            store[key] = {
+                "ts": time.time(),
+                "source": result.source,
+                "instrumental": bool(result.instrumental),
+                "plain_lyrics": result.plain_lyrics,
+                "synced_lines": [[ln.time_sec, ln.text] for ln in result.synced_lines],
+                "duration_sec": float(duration_sec) if duration_sec is not None else None,
+            }
+            if len(store) > self._max_entries:
+                ordered = sorted(store.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))
+                for old_k, _ in ordered[: len(store) - self._max_entries]:
+                    store.pop(old_k, None)
+            self._persist_locked(store)
+
+    def _persist_locked(self, store: dict[str, dict[str, Any]]) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as exc:
+            logger.debug("Lyrics cache write skipped: %s", exc)
+
+
+_SHARED_LYRICS_CACHE: Optional[LyricsCache] = None
+
+
+def get_shared_lyrics_cache() -> LyricsCache:
+    global _SHARED_LYRICS_CACHE
+    if _SHARED_LYRICS_CACHE is None:
+        _SHARED_LYRICS_CACHE = LyricsCache()
+    return _SHARED_LYRICS_CACHE
 
 
 def build_music_search_urls(track: TrackInfo) -> dict[str, str]:
@@ -205,34 +338,71 @@ def _pick_best_lrclib_candidate(
 class LyricsFetcher:
     """Fetches synced (or fallback plain) lyrics from LRCLIB with syncedlyrics fallback."""
 
-    def __init__(self, timeout: float = 8.0) -> None:
+    def __init__(self, timeout: float = 8.0, cache: Optional[LyricsCache] = None) -> None:
         self.timeout = timeout
         self._headers = {
             "User-Agent": APP_USER_AGENT,
             "Accept": "application/json",
         }
+        self._cache = cache
+        self._shared_lrclib_client: Optional[httpx.Client] = None
 
-    def fetch(self, track: TrackInfo) -> LyricsResult:
-        """Fetch lyrics via LRCLIB -> syncedlyrics -> Shazam embedded -> lyrics.ovh."""
+    def __enter__(self) -> "LyricsFetcher":
+        self._shared_lrclib_client = httpx.Client(
+            base_url=LRCLIB_BASE_URL,
+            headers=self._headers,
+            timeout=self.timeout,
+            follow_redirects=True,
+        )
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._shared_lrclib_client is not None:
+            try:
+                self._shared_lrclib_client.close()
+            except Exception:
+                pass
+            self._shared_lrclib_client = None
+
+    def fetch(self, track: TrackInfo, use_cache: bool = True) -> LyricsResult:
+        """Fetch lyrics via local cache -> LRCLIB -> syncedlyrics -> Shazam embedded -> lyrics.ovh."""
+        cache = self._cache if self._cache is not None else (get_shared_lyrics_cache() if use_cache else None)
+        if use_cache and cache is not None and track.title:
+            cached = cache.get(track.title, track.artist)
+            if cached is not None:
+                cached_res, cached_dur = cached
+                if track.duration_sec is None and cached_dur is not None:
+                    track.duration_sec = cached_dur
+                logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
+                return cached_res
+
+        def _store_and_return(res: LyricsResult) -> LyricsResult:
+            if use_cache and cache is not None and (res.has_lyrics or res.instrumental):
+                cache.put(track.title, track.artist, res, duration_sec=track.duration_sec)
+            return res
+
         lrclib_result = self._fetch_from_lrclib(track)
         if lrclib_result and (lrclib_result.is_synced or lrclib_result.instrumental):
-            return lrclib_result
+            return _store_and_return(lrclib_result)
 
         fallback_result = self._fetch_from_syncedlyrics(track)
         if fallback_result and fallback_result.is_synced:
-            return fallback_result
+            return _store_and_return(fallback_result)
 
         # Plain-lyrics priority: LRCLIB plain -> syncedlyrics plain -> Shazam built-in -> lyrics.ovh
         if lrclib_result and lrclib_result.has_lyrics:
-            return lrclib_result
+            return _store_and_return(lrclib_result)
         if fallback_result and fallback_result.has_lyrics:
-            return fallback_result
+            return _store_and_return(fallback_result)
         if (track.embedded_lyrics or "").strip():
-            return LyricsResult(plain_lyrics=track.embedded_lyrics.strip(), source="Shazam")
+            return _store_and_return(LyricsResult(plain_lyrics=track.embedded_lyrics.strip(), source="Shazam"))
 
         ovh_result = self._fetch_from_lyrics_ovh(track)
         if ovh_result and ovh_result.has_lyrics:
-            return ovh_result
+            return _store_and_return(ovh_result)
 
         # Final fallback for acoustic/cover/live variants whose cover artist has no LRCLIB entry:
         # look up the clean song title on LRCLIB (e.g. "7 Years (Acoustic)" -> "7 Years").
@@ -240,7 +410,7 @@ class LyricsFetcher:
         if cleaned_title and cleaned_title.lower() != (track.title or "").strip().lower() and len(cleaned_title) >= 5:
             title_only = self._fetch_from_lrclib_title_only(cleaned_title, track.duration_sec)
             if title_only and title_only.has_lyrics:
-                return title_only
+                return _store_and_return(title_only)
 
         return LyricsResult(source="none")
 
@@ -301,83 +471,95 @@ class LyricsFetcher:
         cleaned_artist = clean_artist_name(track.artist)
         plain_fallback: Optional[LyricsResult] = None
 
-        try:
-            with httpx.Client(
+        owns_client = self._shared_lrclib_client is None
+        client = (
+            httpx.Client(
                 base_url=LRCLIB_BASE_URL,
                 headers=self._headers,
                 timeout=self.timeout,
                 follow_redirects=True,
-            ) as client:
-                # 1. Exact lookup via /api/get (raw, then cleaned title/artist if different)
-                attempts = [(track.title, track.artist, track.album)]
-                if (cleaned_title, cleaned_artist) != (track.title, track.artist):
-                    attempts.append((cleaned_title, cleaned_artist, ""))
+            )
+            if owns_client
+            else self._shared_lrclib_client
+        )
+        try:
+            assert client is not None
+            # 1. Exact lookup via /api/get (raw, then cleaned title/artist if different)
+            attempts = [(track.title, track.artist, track.album)]
+            if (cleaned_title, cleaned_artist) != (track.title, track.artist):
+                attempts.append((cleaned_title, cleaned_artist, ""))
 
-                for t_name, a_name, alb_name in attempts:
-                    get_params: dict[str, Any] = {
-                        "track_name": t_name,
-                        "artist_name": a_name,
-                    }
-                    if alb_name:
-                        get_params["album_name"] = alb_name
-                    if track.duration_sec:
-                        get_params["duration"] = int(round(track.duration_sec))
+            for t_name, a_name, alb_name in attempts:
+                get_params: dict[str, Any] = {
+                    "track_name": t_name,
+                    "artist_name": a_name,
+                }
+                if alb_name:
+                    get_params["album_name"] = alb_name
+                if track.duration_sec:
+                    get_params["duration"] = int(round(track.duration_sec))
 
-                    resp = client.get("/get", params=get_params)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        if isinstance(data, dict):
-                            result = extract_lyrics_from_lrclib_payload(data)
-                            if track.duration_sec is None and isinstance(data.get("duration"), (int, float)):
-                                track.duration_sec = float(data["duration"])
-                            if result.is_synced or result.instrumental:
+                resp = client.get("/get", params=get_params)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        result = extract_lyrics_from_lrclib_payload(data)
+                        if track.duration_sec is None and isinstance(data.get("duration"), (int, float)):
+                            track.duration_sec = float(data["duration"])
+                        if result.is_synced or result.instrumental:
+                            return result
+                        if result.has_lyrics and plain_fallback is None:
+                            plain_fallback = result
+
+            # 2. Structured search via /api/search (deduplicated cleaned & raw pairs)
+            search_pairs = [(cleaned_title, cleaned_artist)]
+            if (track.title, track.artist) != (cleaned_title, cleaned_artist):
+                search_pairs.append((track.title, track.artist))
+            for t_name, a_name in search_pairs:
+                search_params: dict[str, Any] = {"track_name": t_name}
+                if a_name:
+                    search_params["artist_name"] = a_name
+
+                search_resp = client.get("/search", params=search_params)
+                if search_resp.status_code == 200:
+                    candidates = search_resp.json()
+                    if isinstance(candidates, list):
+                        best = _pick_best_lrclib_candidate(candidates, track.duration_sec)
+                        if best:
+                            result = extract_lyrics_from_lrclib_payload(best)
+                            if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
+                                track.duration_sec = float(best["duration"])
+                            if result.is_synced:
                                 return result
                             if result.has_lyrics and plain_fallback is None:
                                 plain_fallback = result
 
-                # 2. Structured search via /api/search (deduplicated cleaned & raw pairs)
-                search_pairs = [(cleaned_title, cleaned_artist)]
-                if (track.title, track.artist) != (cleaned_title, cleaned_artist):
-                    search_pairs.append((track.title, track.artist))
-                for t_name, a_name in search_pairs:
-                    search_params: dict[str, Any] = {"track_name": t_name}
-                    if a_name:
-                        search_params["artist_name"] = a_name
+            # 3. Free-text query fallback via /api/search?q=...
+            query = f"{cleaned_artist} {cleaned_title}".strip()
+            if query:
+                q_resp = client.get("/search", params={"q": query})
+                if q_resp.status_code == 200:
+                    candidates = q_resp.json()
+                    if isinstance(candidates, list):
+                        best = _pick_best_lrclib_candidate(candidates, track.duration_sec)
+                        if best:
+                            result = extract_lyrics_from_lrclib_payload(best)
+                            if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
+                                track.duration_sec = float(best["duration"])
+                            if result.is_synced or not plain_fallback:
+                                return result
 
-                    search_resp = client.get("/search", params=search_params)
-                    if search_resp.status_code == 200:
-                        candidates = search_resp.json()
-                        if isinstance(candidates, list):
-                            best = _pick_best_lrclib_candidate(candidates, track.duration_sec)
-                            if best:
-                                result = extract_lyrics_from_lrclib_payload(best)
-                                if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
-                                    track.duration_sec = float(best["duration"])
-                                if result.is_synced:
-                                    return result
-                                if result.has_lyrics and plain_fallback is None:
-                                    plain_fallback = result
-
-                # 3. Free-text query fallback via /api/search?q=...
-                query = f"{cleaned_artist} {cleaned_title}".strip()
-                if query:
-                    q_resp = client.get("/search", params={"q": query})
-                    if q_resp.status_code == 200:
-                        candidates = q_resp.json()
-                        if isinstance(candidates, list):
-                            best = _pick_best_lrclib_candidate(candidates, track.duration_sec)
-                            if best:
-                                result = extract_lyrics_from_lrclib_payload(best)
-                                if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
-                                    track.duration_sec = float(best["duration"])
-                                if result.is_synced or not plain_fallback:
-                                    return result
-
-                return plain_fallback
+            return plain_fallback
 
         except Exception as exc:
             logger.warning("LRCLIB lookup failed: %s", exc)
             return None
+        finally:
+            if owns_client and client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def _fetch_from_syncedlyrics(self, track: TrackInfo) -> Optional[LyricsResult]:
         cleaned_title = clean_track_title(track.title)

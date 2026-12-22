@@ -16,6 +16,7 @@ import threading
 import time
 import unicodedata
 import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -919,87 +920,105 @@ def identify_by_vocals(
         on_stage("Matching lyrics (Genius + LRCLIB)...")
 
     queries = _build_search_queries(segments)
-    fetcher = LyricsFetcher(timeout=5.0)
     seen_keys: set[tuple[str, str]] = set()
     best_track: Optional[TrackInfo] = None
     best_lyrics: Optional[LyricsResult] = None
     best_score: float = -1.0
     best_pageviews: int = 0
 
-    # Query Genius progressively (best high-confidence query first) and verify candidates
-    # immediately against LRCLIB so we stop as soon as we hit a verified match!
-    checked_count = 0
-    for q in queries:
+    def _verify_candidate(
+        fetcher_obj: LyricsFetcher,
+        cand: TrackInfo,
+        pv: int,
+    ) -> tuple[TrackInfo, int, Optional[LyricsResult], float, float]:
         if cancel_event is not None and cancel_event.is_set():
-            return (None, None)
-        hits_with_stats = _search_genius_with_stats(q, prefer_song_section=False)
-        for cand, pv in hits_with_stats:
+            return (cand, pv, None, 0.0, 0.0)
+        lyrics = fetcher_obj._fetch_from_lrclib(cand)
+        if lyrics is None:
+            return (cand, pv, None, 0.0, 0.0)
+        if lyrics.is_synced:
+            score, offset = align_transcript_to_lrc(segments, lyrics.synced_lines)
+        elif lyrics.has_lyrics:
+            score = _score_against_plain_lyrics(full_norm, lyrics.plain_lyrics)
+            offset = 0.0
+        else:
+            score, offset = 0.0, 0.0
+        return (cand, pv, lyrics, score, offset)
+
+    # Query Genius progressively (best high-confidence query first) and verify each batch
+    # concurrently against LRCLIB over a shared HTTP connection pool!
+    checked_count = 0
+    with LyricsFetcher(timeout=5.0) as fetcher:
+        for q in queries:
             if cancel_event is not None and cancel_event.is_set():
                 return (None, None)
-            k = (clean_track_title(cand.title).lower(), clean_artist_name(cand.artist).lower())
-            if k in seen_keys:
-                continue
-            seen_keys.add(k)
-            checked_count += 1
-            if checked_count > 8:
+            hits_with_stats = _search_genius_with_stats(q, prefer_song_section=False)
+            batch: list[tuple[TrackInfo, int]] = []
+            for cand, pv in hits_with_stats:
+                k = (clean_track_title(cand.title).lower(), clean_artist_name(cand.artist).lower())
+                if k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                checked_count += 1
+                if checked_count > 8:
+                    break
+                batch.append((cand, pv))
+
+            if batch:
+                max_workers = min(4, len(batch))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_verify_candidate, fetcher, cand, pv) for cand, pv in batch]
+                    for fut in as_completed(futures):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return (None, None)
+                        try:
+                            cand, pv, lyrics, score, offset = fut.result()
+                        except Exception:
+                            continue
+                        if lyrics is None:
+                            continue
+                        logger.info(
+                            "Vocal AI candidate: %s (views=%d) | score=%.2f offset=%.2fs synced=%s",
+                            cand.display_name,
+                            pv,
+                            score,
+                            offset,
+                            lyrics.is_synced,
+                        )
+                        is_better = (score > best_score + 0.03) or (
+                            abs(score - best_score) <= 0.03 and pv > best_pageviews
+                        )
+                        if is_better:
+                            best_score = score
+                            best_pageviews = pv
+                            cand.match_offset = offset if score >= 0.56 else 0.0
+                            best_track = cand
+                            best_lyrics = lyrics if lyrics.has_lyrics else None
+
+            if best_score >= 0.70 and best_pageviews >= 200_000 and best_lyrics is not None and best_lyrics.is_synced:
+                break
+            if checked_count >= 8:
                 break
 
-            lyrics = fetcher._fetch_from_lrclib(cand)
-            if lyrics is None:
-                continue
-            if lyrics.is_synced:
-                score, offset = align_transcript_to_lrc(segments, lyrics.synced_lines)
-            elif lyrics.has_lyrics:
-                score = _score_against_plain_lyrics(full_norm, lyrics.plain_lyrics)
-                offset = 0.0
-            else:
-                score, offset = 0.0, 0.0
-
+        # Strict verification threshold: NEVER return a random unverified wrong song!
+        if best_track is not None and best_score >= 0.56:
+            best_track, best_lyrics = _promote_canonical_original(
+                matched_track=best_track,
+                matched_pageviews=best_pageviews,
+                matched_score=best_score,
+                matched_lyrics=best_lyrics,
+                segments=segments,
+                full_norm=full_norm,
+                fetcher=fetcher,
+                cancel_event=cancel_event,
+            )
             logger.info(
-                "Vocal AI candidate: %s (views=%d) | score=%.2f offset=%.2fs synced=%s",
-                cand.display_name,
-                pv,
-                score,
-                offset,
-                lyrics.is_synced,
+                "Vocal AI verified match: %s (score=%.2f, auto-sync offset=%.2fs)",
+                best_track.display_name,
+                best_score,
+                best_track.match_offset,
             )
-            # Prefer a much more famous original if scores are nearly tied (within 0.03)
-            is_better = (score > best_score + 0.03) or (
-                abs(score - best_score) <= 0.03 and pv > best_pageviews
-            )
-            if is_better:
-                best_score = score
-                best_pageviews = pv
-                cand.match_offset = offset if score >= 0.56 else 0.0
-                best_track = cand
-                best_lyrics = lyrics if lyrics.has_lyrics else None
-            if score >= 0.70 and lyrics.is_synced and pv >= 200_000 and not _is_variant_title(cand.title):
-                break
-
-        if best_score >= 0.70 and best_pageviews >= 200_000:
-            break
-        if checked_count > 8:
-            break
-
-    # Strict verification threshold: NEVER return a random unverified wrong song!
-    if best_track is not None and best_score >= 0.56:
-        best_track, best_lyrics = _promote_canonical_original(
-            matched_track=best_track,
-            matched_pageviews=best_pageviews,
-            matched_score=best_score,
-            matched_lyrics=best_lyrics,
-            segments=segments,
-            full_norm=full_norm,
-            fetcher=fetcher,
-            cancel_event=cancel_event,
-        )
-        logger.info(
-            "Vocal AI verified match: %s (score=%.2f, auto-sync offset=%.2fs)",
-            best_track.display_name,
-            best_score,
-            best_track.match_offset,
-        )
-        return (best_track, best_lyrics)
+            return (best_track, best_lyrics)
 
     logger.info(
         "Vocal AI rejected low-confidence candidates (best_score=%.2f < 0.56, queries=%s)",
