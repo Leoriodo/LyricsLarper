@@ -965,7 +965,7 @@ def identify_by_vocals(
                 batch.append((cand, pv))
 
             if batch:
-                max_workers = min(4, len(batch))
+                max_workers = min(2, len(batch))
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     futures = [pool.submit(_verify_candidate, fetcher, cand, pv) for cand, pv in batch]
                     for fut in as_completed(futures):

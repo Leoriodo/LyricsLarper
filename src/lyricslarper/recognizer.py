@@ -35,12 +35,25 @@ class ShazamRateLimitError(RuntimeError):
 
 
 _SHAZAM_COOLDOWN_UNTIL: float = 0.0
+_SHAZAM_NEXT_ALLOWED_AT: float = 0.0
 
 
 def record_shazam_rate_limit(cooldown_sec: float = 25.0) -> None:
     """Pause further Shazam HTTP calls briefly after HTTP 429 so the IP quota recovers."""
     global _SHAZAM_COOLDOWN_UNTIL
     _SHAZAM_COOLDOWN_UNTIL = max(_SHAZAM_COOLDOWN_UNTIL, time.monotonic() + float(cooldown_sec))
+
+
+def record_shazam_retry_delay(retry_ms: int) -> None:
+    """Honor Shazam's ``retryms`` spacing (default >=5.2s) so Stage 2 never triggers 429."""
+    global _SHAZAM_NEXT_ALLOWED_AT
+    delay_sec = max(5.2, min(12.0, float(retry_ms) / 1000.0 + 0.3))
+    _SHAZAM_NEXT_ALLOWED_AT = max(_SHAZAM_NEXT_ALLOWED_AT, time.monotonic() + delay_sec)
+
+
+def shazam_retry_wait_remaining() -> float:
+    """Return seconds to wait before the next Shazam call to honor ``retryms``."""
+    return max(0.0, _SHAZAM_NEXT_ALLOWED_AT - time.monotonic())
 
 
 def shazam_cooldown_remaining() -> float:
@@ -54,9 +67,10 @@ def is_shazam_rate_limited() -> bool:
 
 
 def reset_shazam_cooldown() -> None:
-    """Clear the Shazam cooldown (mainly for unit tests)."""
-    global _SHAZAM_COOLDOWN_UNTIL
+    """Clear Shazam cooldown and retry spacing (mainly for unit tests)."""
+    global _SHAZAM_COOLDOWN_UNTIL, _SHAZAM_NEXT_ALLOWED_AT
     _SHAZAM_COOLDOWN_UNTIL = 0.0
+    _SHAZAM_NEXT_ALLOWED_AT = 0.0
 
 
 @dataclass
@@ -243,6 +257,10 @@ async def recognize_wav_async(
             )
         else:
             retryms = response.get("retryms") if isinstance(response, dict) else None
+            try:
+                record_shazam_retry_delay(int(retryms or 5000))
+            except (TypeError, ValueError):
+                record_shazam_retry_delay(5000)
             logger.info(
                 "Shazam returned no match (matches=%d, retryms=%s)",
                 len(matches) if isinstance(matches, list) else 0,

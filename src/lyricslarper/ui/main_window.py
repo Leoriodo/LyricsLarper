@@ -103,6 +103,7 @@ from ..recognizer import (
     is_shazam_rate_limited,
     recognize_wav,
     recognize_with_fallback,
+    shazam_retry_wait_remaining,
 )
 from ..settings import AppSettings, SettingsStore, clamp_rect_to_screens
 from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
@@ -528,7 +529,15 @@ class IdentifyWorker(QThread):
                         return
                     if early_checked:
                         self.stage_changed.emit(f"Listening deeper ({source_label})...")
-                    if not recorder.wait_until_elapsed(self._duration_sec, self._cancel_event):
+                    # Honor Shazam's retryms (~5.2s) between Stage 1 and Stage 2 so the
+                    # Stage 2 L-R / deep retry doesn't get HTTP 429 rate-limited!
+                    target_elapsed = self._duration_sec
+                    if early_checked and not is_shazam_rate_limited():
+                        wait_more = shazam_retry_wait_remaining()
+                        if wait_more > 0.0:
+                            min_target = (time.monotonic() - recorder.capture_started_at) + wait_more
+                            target_elapsed = max(target_elapsed, min_target)
+                    if not recorder.wait_until_elapsed(target_elapsed, self._cancel_event):
                         return
 
                     snap = recorder.snapshot_wav()
