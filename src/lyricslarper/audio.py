@@ -363,12 +363,18 @@ def _write_wav_int16(path: str, pcm_bytes: bytes, channels: int, sample_rate: in
         wf.writeframes(pcm_bytes)
 
 
-def create_side_channel_wav(wav_path: str) -> Optional[str]:
+def create_side_channel_wav(
+    wav_path: str,
+    require_mono_dominance: bool = False,
+) -> Optional[str]:
     """Build a temporary mono ``(L - R)`` WAV to cancel mono voices (Discord mics) from stereo music.
 
     Discord voice channels stream every user's microphone as pure mono (``L == R``), while
     music bots and browser players output stereo. Subtracting ``L - R`` cancels mono speech
     completely while retaining stereo instruments/chorus for Shazam matching.
+
+    When ``require_mono_dominance=True``, returns a file only if the center mono energy
+    significantly exceeds stereo side energy (strong indicator of someone talking over music).
 
     Returns the temp WAV path (caller MUST delete via :func:`cleanup_wav_file`), or ``None``
     if the input is mono or lacks meaningful stereo separation.
@@ -392,11 +398,16 @@ def create_side_channel_wav(wav_path: str) -> Optional[str]:
 
     stereo = (np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0).reshape(-1, 2)
     full_rms = float(np.sqrt(np.mean(stereo * stereo)))
+    mid = (stereo[:, 0] + stereo[:, 1]) * 0.5
     side = (stereo[:, 0] - stereo[:, 1]) * 0.5
+    mid_rms = float(np.sqrt(np.mean(mid * mid)))
     side_rms = float(np.sqrt(np.mean(side * side)))
 
     # Skip pure/near-mono recordings where L-R is just silence or codec noise
     if side_rms < 0.004 or (full_rms > 1e-6 and (side_rms / full_rms) < 0.05):
+        return None
+
+    if require_mono_dominance and (mid_rms / max(side_rms, 1e-6)) < 2.2:
         return None
 
     norm_pcm, _, _, _ = normalize_float32_to_int16(side, channels=1, max_gain_db=36.0)

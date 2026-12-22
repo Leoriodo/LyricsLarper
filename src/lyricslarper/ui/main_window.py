@@ -100,6 +100,7 @@ from ..recognizer import (
     RecognitionConfig,
     ShazamRateLimitError,
     fetch_cover_art_url,
+    is_shazam_rate_limited,
     recognize_wav,
     recognize_with_fallback,
 )
@@ -492,15 +493,16 @@ class IdentifyWorker(QThread):
                 on_level=self.level_changed.emit,
             ) as recorder:
                 early_sec = 4.0
-                # Stage 1 (Progressive Early-Exit): if target capture >= 6.0s, test Shazam at 4.0s
-                # while keeping the audio stream running uninterrupted. Clean YouTube/Spotify tracks
-                # match in ~4.5s total instead of always waiting the full 8s!
-                if self._duration_sec >= 6.0:
+                early_checked = False
+                # Stage 1 (Progressive Early-Exit): if target capture >= 6.0s and Shazam isn't
+                # cooling down from a 429, quick-check at 4.0s while recording continues uninterrupted.
+                if self._duration_sec >= 6.0 and not is_shazam_rate_limited():
                     if not recorder.wait_until_elapsed(early_sec, self._cancel_event):
                         return
                     early_snap = recorder.snapshot_wav()
                     try:
                         if not early_snap.is_silent:
+                            early_checked = True
                             self.stage_changed.emit("Quick-checking Shazam (4s)...")
                             try:
                                 early_track = recognize_wav(
@@ -509,6 +511,7 @@ class IdentifyWorker(QThread):
                                     timeout_sec=5.5,
                                 )
                             except ShazamRateLimitError:
+                                # Cooldown is now active -> Stage 2 will go straight to Vocal AI
                                 early_track = None
                             if early_track is not None:
                                 track = early_track
@@ -518,12 +521,12 @@ class IdentifyWorker(QThread):
                     finally:
                         cleanup_wav_file(early_snap.wav_path)
 
-                # Stage 2: If early check missed (or duration < 6s), finish full uninterrupted buffer
-                # and run full Shazam + Vocal AI fallback.
+                # Stage 2: If early check missed (or Shazam is cooling down), finish full 8s buffer
+                # and run at most 1 more Shazam call (never 3!) + free offline Vocal AI fallback.
                 if track is None:
                     if self._cancel_event.is_set():
                         return
-                    if self._duration_sec >= 6.0:
+                    if early_checked:
                         self.stage_changed.emit(f"Listening deeper ({source_label})...")
                     if not recorder.wait_until_elapsed(self._duration_sec, self._cancel_event):
                         return
@@ -542,6 +545,8 @@ class IdentifyWorker(QThread):
                             on_stage=self.stage_changed.emit,
                             on_download_progress=self.download_progress.emit,
                             timeout_sec=8.0,
+                            prefer_side_channel_if_voice=early_checked,
+                            allow_extra_shazam_retry=not early_checked,
                         )
                         matched_started_at = snap.capture_started_at
                         matched_note = snap.status_note

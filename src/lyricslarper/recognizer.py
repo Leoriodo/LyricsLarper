@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -31,6 +32,31 @@ _SUSPECT_VARIANT_RE = re.compile(
 
 class ShazamRateLimitError(RuntimeError):
     """Raised when Shazam returns HTTP 429 Too Many Requests."""
+
+
+_SHAZAM_COOLDOWN_UNTIL: float = 0.0
+
+
+def record_shazam_rate_limit(cooldown_sec: float = 25.0) -> None:
+    """Pause further Shazam HTTP calls briefly after HTTP 429 so the IP quota recovers."""
+    global _SHAZAM_COOLDOWN_UNTIL
+    _SHAZAM_COOLDOWN_UNTIL = max(_SHAZAM_COOLDOWN_UNTIL, time.monotonic() + float(cooldown_sec))
+
+
+def shazam_cooldown_remaining() -> float:
+    """Return remaining seconds in Shazam 429 cooldown (0.0 if ready)."""
+    return max(0.0, _SHAZAM_COOLDOWN_UNTIL - time.monotonic())
+
+
+def is_shazam_rate_limited() -> bool:
+    """Return True if Shazam recently returned HTTP 429 and is cooling down."""
+    return shazam_cooldown_remaining() > 0.0
+
+
+def reset_shazam_cooldown() -> None:
+    """Clear the Shazam cooldown (mainly for unit tests)."""
+    global _SHAZAM_COOLDOWN_UNTIL
+    _SHAZAM_COOLDOWN_UNTIL = 0.0
 
 
 @dataclass
@@ -229,8 +255,9 @@ async def recognize_wav_async(
         msg = str(exc)
         low = msg.lower()
         if "429" in low or "rate limit" in low or "too many requests" in low:
-            logger.warning("Shazam rate-limited: %s", exc)
-            raise ShazamRateLimitError("Shazam rate-limited — wait ~15s and retry") from exc
+            record_shazam_rate_limit(25.0)
+            logger.warning("Shazam rate-limited (cooling down 25s): %s", exc)
+            raise ShazamRateLimitError("Shazam rate-limited — cooling down ~25s (using Vocal AI)") from exc
         logger.warning("Shazam recognition failed: %s", exc)
         return None
     finally:
@@ -300,8 +327,10 @@ def recognize_with_fallback(
     on_stage: Optional[Callable[[str], None]] = None,
     on_download_progress: Optional[Callable[[float, float, float], None]] = None,
     timeout_sec: float = 9.0,
+    prefer_side_channel_if_voice: bool = False,
+    allow_extra_shazam_retry: bool = True,
 ) -> tuple[Optional[TrackInfo], Optional[LyricsResult]]:
-    """Run Shazam first, then fall back to free local Vocal-to-Lyrics AI if Shazam misses.
+    """Run Shazam first (respecting 429 cooldown), then fall back to free local Vocal-to-Lyrics AI.
 
     Returns ``(TrackInfo, Optional[LyricsResult])``. When the Vocal AI fallback matches and
     verifies against LRCLIB, the pre-fetched ``LyricsResult`` is returned alongside the
@@ -311,55 +340,100 @@ def recognize_with_fallback(
     if cancel_event is not None and cancel_event.is_set():
         return (None, None)
 
-    if on_stage is not None:
-        on_stage("Identifying track...")
-
     shazam_rate_err: Optional[ShazamRateLimitError] = None
-    try:
-        track = recognize_wav(
-            wav_path,
-            cancel_event=cancel_event,
-            timeout_sec=timeout_sec,
+    rem = shazam_cooldown_remaining()
+    if rem > 0.0:
+        shazam_rate_err = ShazamRateLimitError(
+            f"Shazam cooling down ({int(round(rem))}s left)"
         )
-        if track is not None:
-            return (track, None)
-    except ShazamRateLimitError as exc:
-        shazam_rate_err = exc
         if not cfg.can_use_vocal_fallback:
-            raise
-        logger.info("Shazam rate-limited; falling back to free local Vocal AI")
-
-    if cancel_event is not None and cancel_event.is_set():
-        return (None, None)
-
-    # Fast zero-bloat Discord rescue: cancel mono voices (L - R) and retry Shazam once
-    # before spinning up local Whisper Vocal AI (skipped automatically if audio is mono).
-    if shazam_rate_err is None:
-        side_wav = create_side_channel_wav(wav_path)
-        if side_wav is not None:
-            try:
-                if on_stage is not None:
-                    on_stage("Filtering mono voices (Shazam)...")
-                side_track = recognize_wav(
-                    side_wav,
-                    cancel_event=cancel_event,
-                    timeout_sec=min(6.0, timeout_sec),
-                )
-                if side_track is not None:
-                    side_track.provider = "Shazam (L-R)"
-                    logger.info(
-                        "Shazam matched after mono-voice cancellation (L-R): %s (offset=%.2fs)",
-                        side_track.display_name,
-                        side_track.match_offset,
+            raise shazam_rate_err
+        logger.info("Shazam in 429 cooldown (%.1fs left); skipping straight to Vocal AI", rem)
+    else:
+        # When Stage 1 (4s) already checked normal stereo and strong mono speech is present
+        # over stereo music, spend our single Stage-2 Shazam call on the voice-cancelled L-R mix.
+        used_side_as_primary = False
+        if prefer_side_channel_if_voice:
+            side_wav = create_side_channel_wav(wav_path, require_mono_dominance=True)
+            if side_wav is not None:
+                used_side_as_primary = True
+                try:
+                    if on_stage is not None:
+                        on_stage("Filtering mono voices (Shazam)...")
+                    side_track = recognize_wav(
+                        side_wav,
+                        cancel_event=cancel_event,
+                        timeout_sec=min(6.0, timeout_sec),
                     )
-                    return (side_track, None)
+                    if side_track is not None:
+                        side_track.provider = "Shazam (L-R)"
+                        logger.info(
+                            "Shazam matched after mono-voice cancellation (L-R): %s (offset=%.2fs)",
+                            side_track.display_name,
+                            side_track.match_offset,
+                        )
+                        return (side_track, None)
+                except ShazamRateLimitError as exc:
+                    shazam_rate_err = exc
+                    if not cfg.can_use_vocal_fallback:
+                        raise
+                    logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
+                finally:
+                    cleanup_wav_file(side_wav)
+
+        if not used_side_as_primary and shazam_rate_err is None:
+            if on_stage is not None:
+                on_stage("Identifying track...")
+            try:
+                track = recognize_wav(
+                    wav_path,
+                    cancel_event=cancel_event,
+                    timeout_sec=timeout_sec,
+                )
+                if track is not None:
+                    return (track, None)
             except ShazamRateLimitError as exc:
                 shazam_rate_err = exc
                 if not cfg.can_use_vocal_fallback:
                     raise
-                logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
-            finally:
-                cleanup_wav_file(side_wav)
+                logger.info("Shazam rate-limited; falling back to free local Vocal AI")
+
+        if cancel_event is not None and cancel_event.is_set():
+            return (None, None)
+
+        # Single-stage mode (no 4s early check): allow one L-R mono-voice cancellation retry
+        # before spinning up local Whisper Vocal AI (strictly capped at <= 2 Shazam calls per spot).
+        if (
+            allow_extra_shazam_retry
+            and not used_side_as_primary
+            and shazam_rate_err is None
+            and not is_shazam_rate_limited()
+        ):
+            side_wav = create_side_channel_wav(wav_path)
+            if side_wav is not None:
+                try:
+                    if on_stage is not None:
+                        on_stage("Filtering mono voices (Shazam)...")
+                    side_track = recognize_wav(
+                        side_wav,
+                        cancel_event=cancel_event,
+                        timeout_sec=min(6.0, timeout_sec),
+                    )
+                    if side_track is not None:
+                        side_track.provider = "Shazam (L-R)"
+                        logger.info(
+                            "Shazam matched after mono-voice cancellation (L-R): %s (offset=%.2fs)",
+                            side_track.display_name,
+                            side_track.match_offset,
+                        )
+                        return (side_track, None)
+                except ShazamRateLimitError as exc:
+                    shazam_rate_err = exc
+                    if not cfg.can_use_vocal_fallback:
+                        raise
+                    logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
+                finally:
+                    cleanup_wav_file(side_wav)
 
     if cancel_event is not None and cancel_event.is_set():
         return (None, None)

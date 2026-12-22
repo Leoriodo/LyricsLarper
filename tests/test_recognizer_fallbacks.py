@@ -17,6 +17,8 @@ from lyricslarper.recognizer import (
     ShazamRateLimitError,
     parse_shazam_response,
     recognize_with_fallback,
+    record_shazam_rate_limit,
+    reset_shazam_cooldown,
 )
 from lyricslarper.settings import AppSettings, SettingsStore
 from lyricslarper.vocal_fallback import (
@@ -427,3 +429,25 @@ def test_recognize_with_fallback_uses_side_channel_before_vocal_ai(tmp_path: Pat
     mock_ai.assert_not_called()
     # Temp side WAV must always be cleaned up in finally
     assert not side_tmp.exists()
+
+
+def test_recognize_with_fallback_skips_shazam_during_429_cooldown() -> None:
+    ai_track = TrackInfo(title="Promise", artist="Laufey", match_offset=10.0, provider="Vocal AI")
+    ai_lyrics = LyricsResult(synced_lines=[LyricLine(10.0, "I made a promise")], source="LRCLIB")
+
+    record_shazam_rate_limit(20.0)
+    try:
+        with (
+            patch("lyricslarper.recognizer.recognize_wav") as mock_shazam,
+            patch("lyricslarper.recognizer.identify_by_vocals", return_value=(ai_track, ai_lyrics)) as mock_ai,
+            patch("lyricslarper.recognizer.is_whisper_available", return_value=True),
+        ):
+            cfg = RecognitionConfig(vocal_fallback_enabled=True, vocal_model_size="small")
+            track, pre = recognize_with_fallback("dummy.wav", config=cfg)
+
+        assert track is ai_track
+        assert pre is ai_lyrics
+        mock_shazam.assert_not_called()
+        mock_ai.assert_called_once()
+    finally:
+        reset_shazam_cooldown()
