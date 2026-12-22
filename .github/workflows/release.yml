@@ -33,10 +33,11 @@ jobs:
         run: |
           python -m pytest -v
 
-      - name: Generate Windows .ico icon
+      - name: Generate Windows .ico icon and non-colliding PyInstaller entrypoint
         shell: pwsh
         run: |
           python -c "import sys; from pathlib import Path; sys.path.insert(0, 'src'); from lyricslarper.shortcuts import generate_app_icon; p = generate_app_icon(Path('build/lyricslarper.ico'), force=True); print('Icon ready:', p, p.stat().st_size)"
+          python -c "from pathlib import Path; Path('build/exe_entry.py').write_text('from lyricslarper.launcher import main\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n', encoding='utf-8')"
 
       - name: Build standalone Windows executable (PyInstaller)
         shell: pwsh
@@ -51,6 +52,7 @@ jobs:
             --paths src `
             --add-data "src/lyricslarper/ui/styles.qss;lyricslarper/ui" `
             --add-data "src/lyricslarper/ui/assets;lyricslarper/ui/assets" `
+            --collect-submodules lyricslarper `
             --collect-all faster_whisper `
             --collect-all ctranslate2 `
             --collect-all onnxruntime `
@@ -72,16 +74,22 @@ jobs:
             --exclude-module PySide6.QtPdfWidgets `
             --exclude-module PySide6.QtMultimedia `
             --exclude-module PySide6.QtSql `
-            lyricslarper.pyw
+            build/exe_entry.py
 
-      - name: Smoke-test bundled executable imports
+      - name: Smoke-test bundled executable end-to-end
         shell: pwsh
         run: |
           if (-not (Test-Path "dist/LyricsLarper/LyricsLarper.exe")) {
             Write-Error "LyricsLarper.exe was not generated!"
             exit 1
           }
-          Get-Item "dist/LyricsLarper/LyricsLarper.exe" | Select-Object Name, Length
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process -FilePath "dist/LyricsLarper/LyricsLarper.exe" -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) {
+            Write-Error "LyricsLarper.exe --smoke-test failed with exit code $($p.ExitCode)!"
+            exit 1
+          }
+          Write-Host "LyricsLarper.exe --smoke-test PASSED (exit code 0)"
 
       - name: Package Windows ZIP archive
         shell: pwsh
