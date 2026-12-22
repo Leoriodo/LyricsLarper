@@ -306,7 +306,7 @@ def test_shazam_embedded_lyrics_extraction_and_fetcher_fallback() -> None:
         patch.object(fetcher, "_fetch_from_syncedlyrics", return_value=None),
         patch.object(fetcher, "_fetch_from_lyrics_ovh", return_value=None),
     ):
-        res = fetcher.fetch(track)
+        res = fetcher.fetch(track, use_cache=False)
     assert res.source == "Shazam"
     assert "Baby don't hurt me" in res.plain_lyrics
 
@@ -401,7 +401,7 @@ def test_acoustic_cover_without_artist_lyrics_falls_back_to_clean_title() -> Non
         patch.object(fetcher, "_fetch_from_lyrics_ovh", return_value=None),
         patch.object(fetcher, "_fetch_from_lrclib_title_only", return_value=title_lrc) as mock_title,
     ):
-        res = fetcher.fetch(track)
+        res = fetcher.fetch(track, use_cache=False)
     assert res is title_lrc
     mock_title.assert_called_once_with("7 Years", None)
 
