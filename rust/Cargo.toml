@@ -28,10 +28,11 @@ windows-core = "0.101"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true
 
-# Quick rebuilds while working, with fast libraries.
+# rebuilds the app quickly while working, on top of optimized libraries
 [profile.dev]
 opt-level = 1
 debug = false

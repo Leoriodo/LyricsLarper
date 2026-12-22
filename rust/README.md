@@ -2,7 +2,7 @@
 
 A Windows app that names the song your PC is playing and shows its lyrics in time with the music.
 It is a rewrite in Rust of [LyricsLarper](https://github.com/Leoriodo/LyricsLarper) by Leoriodo
-(MIT License, see `LICENSE`). No account, API key or Python needed.
+(MIT License). It needs no account, API key or Python.
 
 ## Start it
 
@@ -27,18 +27,19 @@ the overlay, play or pause, and moving the lyrics half a second back or ahead.
 
 When one player (Spotify, a browser with YouTube, and so on) tells Windows what it is playing, the app
 checks that with LRCLIB, a public lyrics site, and shows the lyrics at the player's own position. This
-takes well under a second. A video is only trusted this way when its length fits the song. The app
-starts listening at the same moment, so nothing is lost when the player cannot help:
+takes well under a second. A video is only trusted when its length fits the song.
+
+The app starts listening at the same moment, in case the player cannot name the song:
 
 1. It records what the PC plays, either everything or one app. It never uses the microphone.
 2. It makes a sound fingerprint on the PC and sends only that to Shazam.
 3. If Shazam has no answer, a speech model on the PC writes down the sung words, and those words are
    looked up. This helps with songs played by Discord bots. The model downloads on first use:
-   967 MB for Best, 290 MB for Balanced, 151 MB for Fast. The model
-   leaves memory after 30 seconds without use. This can be turned off in Settings.
+   967 MB for Best, 290 MB for Balanced, 151 MB for Fast. It leaves memory after 30 seconds without
+   use. **Match by sung words** in Settings turns this step off.
 4. Lyrics come from LRCLIB, then NetEase, then lyrics.ovh.
 
-Either way the lyrics then pause, skip and jump together with the player.
+The lyrics pause, skip and jump together with the player.
 
 ## In games
 
@@ -48,7 +49,8 @@ in exclusive full screen hide other windows, so use a borderless window there.
 
 ## Your data
 
-Settings, history, saved lyrics, the speech model and the log are in `%LOCALAPPDATA%\LyricsLarper`.
+Settings, history, saved lyrics, the speech model and the log are in the LyricsLarper folder of
+`%LOCALAPPDATA%`.
 Set `LYRICSLARPER_DATA` to use another folder.
 
 ## Options
@@ -68,5 +70,6 @@ cargo test
 cargo build --release
 ```
 
-The result is `target\release\lyricslarper.exe`. It builds with the `x86_64-pc-windows-gnu` toolchain
-and a MinGW-w64 GCC.
+The program appears in the target/release folder.
+The build needs the `x86_64-pc-windows-gnu` toolchain and a MinGW-w64 GCC. It takes several minutes,
+because the release settings favour a small program.

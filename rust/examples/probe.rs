@@ -1,5 +1,7 @@
-//! Runs the identification pipeline from the command line, for testing.
-//! probe identify [app.exe] | probe words <size> <file.f32> | probe apps
+/*!
+ * Runs the identification pipeline from the command line, for testing.  Usage: `probe identify
+ * [app.exe]`, `probe words <size> <file.f32>` or `probe apps`.
+ */
 
 use lyricslarper::identify::{demo, find_by_words, for_words, Event, Job, Shared};
 use lyricslarper::capture::{Capture, Clip, Source};
@@ -39,7 +41,7 @@ fn identify(app: Option<String>) {
     };
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    // With "player" as third argument, ask the player too, as the app does.
+    // asks the player too, as the app does, when "player" is among the arguments
     let (st, sr) = mpsc::channel();
     let _o = media::Observer::start(move |e| {
         if let media::MediaEvent::Sessions(s) = e {
@@ -69,7 +71,7 @@ fn identify(app: Option<String>) {
     println!("highest level {top:.2}");
 }
 
-/// Record and save them as raw 16 kHz mono floats.
+/** Records the app and saves the sound as raw 16 kHz mono floats. */
 fn record(file: &str, app: Option<String>, seconds: u64) {
     let source = app.map_or(Source::System, Source::Process);
     let capture = Capture::start(&source).unwrap();
@@ -92,7 +94,7 @@ fn words(size: &str, file: &str, step: usize) {
     let pcm: Vec<f32> =
         bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
     let mut model = whisper::Transcriber::load(size).unwrap();
-    // Eight seconds from several places, like pressing Spot at different moments.
+    // tries several starting points, like pressing Spot at different moments
     let last = (pcm.len() / 16_000).saturating_sub(8);
     for start in (0..=last).step_by(step) {
         let part = pcm[start * 16_000..].iter().copied().take(8 * 16_000).collect();

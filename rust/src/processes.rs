@@ -1,4 +1,4 @@
-//! Finding running apps, for per-app audio capture.
+/*! Finds running apps, for per-app audio capture. */
 
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::CloseHandle;
@@ -14,7 +14,7 @@ pub struct Process {
     pub name: String,
 }
 
-/// Apps people usually listen in, shown first in the picker.
+/** The apps people usually listen in, shown first in the picker. */
 const PRIORITY: &[&str] = &[
     "spotify.exe", "discord.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
     "opera.exe", "vlc.exe", "applemusic.exe", "itunes.exe", "tidal.exe", "steam.exe",
@@ -42,13 +42,15 @@ pub fn all() -> Vec<Process> {
     out
 }
 
-/// The top process of an app such as Discord that runs as many processes. When the app runs
-/// more than once, the copy that is making sound wins.
+/**
+ * Returns the top process of an app that runs as many processes, such as Discord. If the app runs
+ * more than once, returns the copy that is making sound.
+ */
 pub fn root_pid(name: &str) -> Option<u32> {
     root_of(&all(), name, &sounding_pids().unwrap_or_default())
 }
 
-/// Processes with sound playing right now.
+/** Returns the processes with sound playing right now. */
 fn sounding_pids() -> windows::core::Result<HashSet<u32>> {
     let mut out = HashSet::new();
     unsafe {
@@ -81,7 +83,7 @@ fn root_of(processes: &[Process], name: &str, sounding: &HashSet<u32>) -> Option
     let parents: HashMap<u32, u32> = processes.iter().map(|p| (p.pid, p.parent)).collect();
     let makes_sound = |root: u32| {
         sounding.iter().any(|pid| {
-            // Follow the parents upwards. The limit guards against reused process ids.
+            // the limit guards against reused process ids while following the parents
             let chain = std::iter::successors(Some(*pid), |p| parents.get(p).copied());
             chain.take(12).any(|p| p == root)
         })
@@ -93,7 +95,7 @@ fn root_of(processes: &[Process], name: &str, sounding: &HashSet<u32>) -> Option
         .map(|p| p.pid)
 }
 
-/// Known media apps that are running now, best first.
+/** Lists the known media apps that are running now, best first. */
 pub fn media_apps() -> Vec<String> {
     let running = all();
     PRIORITY

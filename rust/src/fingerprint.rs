@@ -1,5 +1,7 @@
-//! Audio fingerprints in the format Shazam accepts: spectral peaks packed into a small
-//! binary signature. Written from the published description of the format.
+/*!
+ * Packs spectral peaks into the binary signature that Shazam accepts. Written from the published
+ * description of the format.
+ */
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -10,7 +12,7 @@ const STEP: usize = 128;
 const BINS: usize = SIZE / 2 + 1;
 const RING: usize = 256;
 const MIN_POWER: f32 = 1.0 / 64.0;
-/// Passes between a spectrum arriving and its peaks being decided.
+/** The passes between a spectrum arriving and its peaks being decided. */
 const LAG: usize = 46;
 
 struct Peak {
@@ -24,7 +26,7 @@ pub struct Signature {
     pub sample_ms: u64,
 }
 
-/// Fingerprint mono 16 kHz audio. The match offset refers to the first sample.
+/** Fingerprints mono 16 kHz audio. The match offset refers to the first sample. */
 pub fn signature(pcm: &[i16]) -> Signature {
     let bands = find_peaks(pcm);
     let bytes = encode(&bands, pcm.len());
@@ -34,11 +36,11 @@ pub fn signature(pcm: &[i16]) -> Signature {
     }
 }
 
-/// Peaks grouped into the format's four frequency bands.
+/** Finds the peaks in each of the format's four frequency bands. */
 fn find_peaks(pcm: &[i16]) -> [Vec<Peak>; 4] {
     let mut bands: [Vec<Peak>; 4] = Default::default();
     let fft = FftPlanner::<f32>::new().plan_fft_forward(SIZE);
-    // A Hann window of SIZE + 2 points without its two zero ends.
+    // leaves out the two zero ends of a Hann window of SIZE + 2 points
     let window: Vec<f32> = (1..=SIZE)
         .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (SIZE + 1) as f32).cos())
         .collect();
@@ -59,7 +61,7 @@ fn find_peaks(pcm: &[i16]) -> [Vec<Peak>; 4] {
             *out = (c.norm_sqr() / (1 << 17) as f32).max(1e-10);
         }
 
-        // Widen each peak over nearby bins, then over the 1st, 3rd and 6th earlier passes.
+        // widens each peak over nearby bins, then over the 1st, 3rd and 6th earlier passes
         let mut wide = raw[slot];
         for b in 0..BINS - 2 {
             wide[b] = wide[b].max(wide[b + 1]).max(wide[b + 2]);
@@ -149,7 +151,7 @@ fn encode(bands: &[Vec<Peak>; 4], samples: usize) -> Vec<u8> {
         0,
         0,
         0,
-        3 << 27, // 16 kHz
+        3 << 27, // stands for 16 kHz
         0,
         0,
         samples as u32 + (RATE as f32 * 0.24) as u32,
@@ -170,7 +172,7 @@ fn encode(bands: &[Vec<Peak>; 4], samples: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Two alternating tones, which gives steady peaks at known frequencies.
+    /** Returns two alternating tones, which give steady peaks at known frequencies. */
     fn tones() -> Vec<i16> {
         (0..RATE as usize * 6)
             .map(|i| {

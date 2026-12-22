@@ -1,4 +1,4 @@
-//! Gives the program its icon and name in Windows.
+/*! Gives the program its icon and name in Windows. */
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
@@ -7,7 +7,7 @@ fn main() {
     r.set("ProductName", "LyricsLarper");
     r.set("FileDescription", "LyricsLarper");
     if let Err(e) = r.compile() {
-        // The app works without them.
+        // the app also runs without an icon
         println!("cargo:warning=no icon in the program file: {e}");
     }
 }

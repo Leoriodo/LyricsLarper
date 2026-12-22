@@ -1,4 +1,4 @@
-//! Notices which program is in front, so the overlay can open by itself in games.
+/*! Notices which program is in front, so the overlay can open by itself in games. */
 
 use crate::store::Rect;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,14 +13,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-/// Parts of Windows and its overlays, which nobody means by "a game".
+/** Parts of Windows and its overlays, which are never offered as games. */
 const NOT_GAMES: &[&str] = &[
     "explorer.exe", "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe",
     "startmenuexperiencehost.exe", "applicationframehost.exe", "textinputhost.exe", "lockapp.exe",
     "dwm.exe", "systemsettings.exe", "taskmgr.exe", "nvidia overlay.exe", "gamebar.exe",
 ];
 
-/// Places offered for the overlay.
+/** The places offered for the overlay. */
 pub const SPOTS: [(&str, &str); 6] = [
     ("top-left", "Top left"),
     ("top-center", "Top middle"),
@@ -30,7 +30,7 @@ pub const SPOTS: [(&str, &str); 6] = [
     ("bottom-right", "Bottom right"),
 ];
 
-/// Where a window of this size goes on the screen for one of `SPOTS`.
+/** Returns the corner of a window placed at one of `SPOTS`. */
 pub fn spot_position(spot: &str, screen: Rect, [w, h]: [i32; 2]) -> [i32; 2] {
     const MARGIN: i32 = 28;
     let [sx, sy, sw, sh] = screen;
@@ -63,7 +63,7 @@ fn process_name(pid: u32) -> Option<String> {
     path.rsplit('\\').next().map(String::from)
 }
 
-/// Programs with a window: file name and window title, by name.
+/** Lists the programs that have a window, as file name and window title. */
 pub fn open_programs() -> Vec<(String, String)> {
     unsafe extern "system" fn add(window: HWND, out: LPARAM) -> BOOL {
         let out = &mut *(out.0 as *mut Vec<(u32, String)>);
@@ -93,7 +93,7 @@ pub fn open_programs() -> Vec<(String, String)> {
     out
 }
 
-/// Reports the program in front whenever it changes, while switched on.
+/** Reports the program in front whenever it changes, while switched on. */
 pub struct Watcher {
     on: Arc<AtomicBool>,
 }
@@ -111,7 +111,7 @@ impl Watcher {
                     continue;
                 }
                 let pid = window_pid(unsafe { GetForegroundWindow() });
-                // Dragging the overlay must not count as leaving the game.
+                // dragging the overlay does not count as leaving the game
                 if pid == 0 || pid == last || pid == std::process::id() {
                     continue;
                 }

@@ -1,4 +1,4 @@
-//! LRC parsing, title/artist cleanup and LRCLIB result handling.
+/*! Parses LRC files, cleans up titles and artists, and reads LRCLIB results. */
 
 use crate::models::{format_timestamp, round_to, LyricLine, LyricsResult, TrackInfo};
 use regex::Regex;
@@ -38,7 +38,7 @@ re!(INLINE_FEAT, r"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+.+$");
 re!(ARTIST_FEAT, r"(?i)\s*[(\[]\s*(?:feat\.?|ft\.?|featuring|with)\b[^)\]]*[)\]]");
 re!(TRAILING_BRACKET, r"\s*[(\[]\s*$");
 
-/// Strip "(feat. ...)", "(Remastered)", "[Official Video]", "- Radio Edit" and the like.
+/** Strips "(feat. ...)", "(Remastered)", "[Official Video]", "- Radio Edit" and similar parts. */
 pub fn clean_track_title(title: &str) -> String {
     let original = title.trim();
     let mut cleaned = original.to_string();
@@ -55,7 +55,9 @@ pub fn clean_track_title(title: &str) -> String {
     if cleaned.is_empty() { original.into() } else { cleaned }
 }
 
-/// The lead artist. Bracketed features go first so "A (Ft. B, C)" never leaves "A (Ft. B".
+/**
+ * Returns the lead artist. Bracketed features go first, so "A (Ft. B, C)" never leaves "A (Ft. B".
+ */
 pub fn clean_artist_name(artist: &str) -> String {
     let original = artist.trim();
     let s = ARTIST_FEAT.replace_all(original, "");
@@ -65,14 +67,14 @@ pub fn clean_artist_name(artist: &str) -> String {
     if lead.is_empty() { original.into() } else { lead }
 }
 
-/// Cache and nudge key: the same song under different suffixes shares one entry.
+/** Returns the cache and nudge key. Titles that differ only in a suffix share one. */
 pub fn song_key(title: &str, artist: &str) -> Option<String> {
     let title = clean_track_title(title).to_lowercase();
     (!title.is_empty())
         .then(|| duet_key(&format!("{}||{title}", clean_artist_name(artist).to_lowercase())))
 }
 
-/// Catalogues disagree on "A y B" and "A & B", so keys use one of them.
+/** Rewrites "A y B" to "A & B" in a key, because catalogues use both. */
 pub fn duet_key(key: &str) -> String {
     match key.split_once("||") {
         Some((artist, title)) => format!("{}||{title}", artist.replace(" y ", " & ")),
@@ -80,7 +82,10 @@ pub fn duet_key(key: &str) -> String {
     }
 }
 
-/// The title and artist named inside an LRC file, or in a file name such as "Artist - Title".
+/**
+ * Returns the title and artist named inside an LRC file, or in a file name such as "Artist -
+ * Title".
+ */
 pub fn lrc_song(lrc: &str, file_name: &str) -> Option<(String, String)> {
     let tag = |name: &str| {
         lrc.lines().find_map(|l| {
@@ -102,7 +107,7 @@ pub fn lrc_song(lrc: &str, file_name: &str) -> Option<(String, String)> {
     }
 }
 
-/// Parse LRC text into time-ordered lines. A positive `[offset:ms]` shows lyrics earlier.
+/** Parses LRC text into time-ordered lines. A positive `[offset:ms]` shows lyrics earlier. */
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut offset = 0.0;
     let mut entries: Vec<(f64, String)> = Vec::new();
@@ -125,11 +130,11 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     for e in &mut entries {
         e.0 = (e.0 - offset).max(0.0);
     }
-    entries.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: ties keep file order
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0)); // a stable sort keeps the file order of ties
 
     let mut out: Vec<LyricLine> = Vec::new();
     for (t, text) in entries {
-        // Collapse runs of empty instrumental markers.
+        // collapses runs of empty instrumental markers
         if text.is_empty() && out.last().is_some_and(|l| l.text.is_empty()) {
             continue;
         }
@@ -138,7 +143,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     out
 }
 
-/// Write timed lyrics as an .lrc file. `shift` moves every line, for a corrected timing.
+/** Writes timed lyrics as an .lrc file. `shift` moves every line, for a corrected timing. */
 pub fn to_lrc(track: &TrackInfo, lines: &[LyricLine], shift: f64) -> String {
     let mut out = String::new();
     let mut tag = |name: &str, value: &str| {
@@ -173,7 +178,10 @@ pub fn lyrics_from_lrclib(item: &Value) -> LyricsResult {
     }
 }
 
-/// Best search hit: synced beats plain, then closest duration, then LRCLIB's own order.
+/**
+ * Returns the best search hit: synced before plain, then the closest duration, then LRCLIB's
+ * order.
+ */
 pub fn pick_best_candidate(items: &[Value], duration: Option<f64>) -> Option<&Value> {
     let score = |v: &Value| {
         let penalty = match (duration, v["duration"].as_f64()) {
@@ -222,7 +230,7 @@ impl LyricsCandidate {
     }
 }
 
-/// Turn an LRCLIB search response into the list shown in the lyrics picker.
+/** Turns an LRCLIB search response into the list shown in the lyrics picker. */
 pub fn candidates_from_search(items: &[Value], query: &str, limit: usize) -> Vec<LyricsCandidate> {
     let mut out: Vec<_> = items
         .iter()
@@ -249,7 +257,7 @@ pub fn candidates_from_search(items: &[Value], query: &str, limit: usize) -> Vec
     out
 }
 
-/// Percent-encode for a URL. `plus` writes spaces as "+", for query strings.
+/** Percent-encodes text for a URL. `plus` writes spaces as "+", for query strings. */
 pub fn url_encode(text: &str, plus: bool) -> String {
     let mut out = String::new();
     for b in text.bytes() {
