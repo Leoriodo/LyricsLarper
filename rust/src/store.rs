@@ -430,7 +430,10 @@ impl Nudges {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+// Missing fields get a default: the original leaves most out for songs without lyrics, and one
+// unreadable entry would lose the whole file.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct CachedLyrics {
     ts: f64,
     source: String,
@@ -439,7 +442,6 @@ struct CachedLyrics {
     synced_lines: Vec<(f64, String)>,
     duration_sec: Option<f64>,
     /// Every source was asked and none had lyrics.
-    #[serde(default)]
     miss: bool,
 }
 
@@ -571,6 +573,26 @@ mod tests {
         let p = &s.game_profiles[0];
         assert!(p.is_for("CS2.exe") && p.is_for("cs2") && !p.is_for("cs.exe"));
         assert_eq!((p.label(), p.overlay_x, p.click_through), ("cs2", 5, false));
+    }
+
+    #[test]
+    fn keeps_a_lyrics_cache_written_by_the_original() {
+        let f = TempFile::new("python_cache");
+        let now = unix_now();
+        let text = format!(
+            r#"{{"lukas graham||7 years": {{"ts": {now}, "source": "LRCLIB", "instrumental": false,
+            "plain_lyrics": "", "synced_lines": [[1.5, "Once"]], "duration_sec": 237.0}},
+            "nobody||nothing": {{"ts": {now}, "miss": true}}}}"#
+        );
+        fs::write(&f.0, text).unwrap();
+        let mut c = LyricsCache::open(f.0.clone());
+        let lyrics = LyricsResult { plain_lyrics: "La".into(), ..Default::default() };
+        c.put(&TrackInfo::new("New", "Someone"), &lyrics).unwrap();
+        let c = LyricsCache::open(f.0.clone());
+        let (old, length) = c.get(&TrackInfo::new("7 Years", "Lukas Graham")).unwrap();
+        assert_eq!((old.synced_lines.len(), length), (1, Some(237.0)));
+        assert!(!c.get(&TrackInfo::new("Nothing", "Nobody")).unwrap().0.has_lyrics());
+        assert!(c.get(&TrackInfo::new("New", "Someone")).is_some());
     }
 
     #[test]

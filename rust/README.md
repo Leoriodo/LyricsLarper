@@ -13,15 +13,15 @@ right-click the tray icon.
 | To do this | Do that |
 | --- | --- |
 | Spot a song, or stop listening | Ctrl + Alt + S |
-| Open or close the small overlay | Ctrl + Alt + O |
+| Open or close the small overlay | The small-window button at the top, or the tray menu |
 | Let mouse clicks pass through the overlay | Ctrl + Alt + T |
 | Play or pause | Space |
 | Shift the lyrics half a second (hold Shift for a tenth) | Left and right arrows |
 | Jump to a line, or mark it as playing now | Click the line |
 | Use your own lyrics | Drop an `.lrc` file on the window |
 
-The global hotkeys can be changed in Settings. Three more are off until you set them: play or pause,
-and moving the lyrics half a second back or ahead.
+The global hotkeys can be changed in Settings. Four more are off until you set them:
+the overlay, play or pause, and moving the lyrics half a second back or ahead.
 
 ## How it finds songs
 
@@ -34,7 +34,8 @@ starts listening at the same moment, so nothing is lost when the player cannot h
 2. It makes a sound fingerprint on the PC and sends only that to Shazam.
 3. If Shazam has no answer, a speech model on the PC writes down the sung words, and those words are
    looked up. This helps with songs played by Discord bots. The model downloads on first use:
-   967 MB for Best, 290 MB for Balanced, 151 MB for Fast. This can be turned off in Settings.
+   967 MB for Best, 290 MB for Balanced, 151 MB for Fast. The model
+   leaves memory after 30 seconds without use. This can be turned off in Settings.
 4. Lyrics come from LRCLIB, then NetEase, then lyrics.ovh.
 
 Either way the lyrics then pause, skip and jump together with the player.
@@ -58,8 +59,7 @@ Set `LYRICSLARPER_DATA` to use another folder.
 ## Not in this version yet
 
 These parts of the Python app are missing: updating itself, the shortcut entries in the tray menu,
-the theme's Reset button, Shazam links in the history, the buttons on the in-app banner, and the
-changes in 1.3.1.
+the theme's Reset button, Shazam links in the history, and the buttons on the in-app banner.
 
 ## Build it
 

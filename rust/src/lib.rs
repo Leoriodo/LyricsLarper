@@ -29,7 +29,7 @@ pub const APP_NAME: &str = "LyricsLarper";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_HOTKEY: &str = "<ctrl>+<alt>+s";
 pub const DEFAULT_CLICKTHROUGH_HOTKEY: &str = "<ctrl>+<alt>+t";
-pub const DEFAULT_OVERLAY_HOTKEY: &str = "<ctrl>+<alt>+o";
+pub const DEFAULT_OVERLAY_HOTKEY: &str = "";
 pub const DEFAULT_CAPTURE_SECONDS: f64 = 8.0;
 
 /// Seconds on a clock that never jumps.

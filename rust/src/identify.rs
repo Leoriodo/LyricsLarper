@@ -453,7 +453,7 @@ impl Worker {
 }
 
 /// Seconds without use after which the speech model leaves memory. It takes over 1 GB.
-const KEEP_MODEL: u64 = 300;
+const KEEP_MODEL: u64 = 30;
 
 fn free_later(model: Arc<Mutex<Option<Transcriber>>>) {
     static USES: AtomicU64 = AtomicU64::new(0);
