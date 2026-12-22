@@ -55,6 +55,12 @@ Set `LYRICSLARPER_DATA` to use another folder.
 `--demo`, `--minimized`, `--duration <4 to 12>`, `--hotkey "<ctrl>+<alt>+s"`,
 `--clickthrough-hotkey "<ctrl>+<alt>+t"`, `--allow-multiple`, `--smoke-test`, `--help`
 
+## Not in this version yet
+
+These parts of the Python app are missing: updating itself, the shortcut entries in the tray menu,
+the theme's Reset button, Shazam links in the history, the buttons on the in-app banner, and the
+changes in 1.3.1.
+
 ## Build it
 
 ```
