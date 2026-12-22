@@ -469,6 +469,9 @@ class LyricsFetcher:
 
         cleaned_title = clean_track_title(track.title)
         cleaned_artist = clean_artist_name(track.artist)
+        # Normalize Spanish/Portuguese collab separator ("Bizarrap y Milo j" -> "Bizarrap & Milo j")
+        amp_artist = re.sub(r"\s+y\s+", " & ", cleaned_artist, flags=re.IGNORECASE)
+        lead_artist = re.split(r"\s*(?:&|\by\b)\s*", cleaned_artist, maxsplit=1, flags=re.IGNORECASE)[0].strip()
         plain_fallback: Optional[LyricsResult] = None
 
         owns_client = self._shared_lrclib_client is None
@@ -484,10 +487,15 @@ class LyricsFetcher:
         )
         try:
             assert client is not None
-            # 1. Exact lookup via /api/get (raw, then cleaned title/artist if different)
-            attempts = [(track.title, track.artist, track.album)]
-            if (cleaned_title, cleaned_artist) != (track.title, track.artist):
-                attempts.append((cleaned_title, cleaned_artist, ""))
+            # 1. Exact lookup via /api/get (raw, then cleaned / '&' collab variants without strict album)
+            attempts: list[tuple[str, str, str]] = []
+            for cand in (
+                (track.title, track.artist, track.album),
+                (cleaned_title, cleaned_artist, ""),
+                (cleaned_title, amp_artist, ""),
+            ):
+                if cand[0] and cand not in attempts:
+                    attempts.append(cand)
 
             for t_name, a_name, alb_name in attempts:
                 get_params: dict[str, Any] = {
@@ -511,10 +519,16 @@ class LyricsFetcher:
                         if result.has_lyrics and plain_fallback is None:
                             plain_fallback = result
 
-            # 2. Structured search via /api/search (deduplicated cleaned & raw pairs)
-            search_pairs = [(cleaned_title, cleaned_artist)]
-            if (track.title, track.artist) != (cleaned_title, cleaned_artist):
-                search_pairs.append((track.title, track.artist))
+            # 2. Structured search via /api/search (deduplicated cleaned, '&', lead-artist & raw pairs)
+            search_pairs: list[tuple[str, str]] = []
+            for pair in (
+                (cleaned_title, cleaned_artist),
+                (cleaned_title, amp_artist),
+                (cleaned_title, lead_artist),
+                (track.title, track.artist),
+            ):
+                if pair[0] and pair not in search_pairs:
+                    search_pairs.append(pair)
             for t_name, a_name in search_pairs:
                 search_params: dict[str, Any] = {"track_name": t_name}
                 if a_name:

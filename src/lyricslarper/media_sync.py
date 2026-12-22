@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -32,8 +33,115 @@ def is_smtc_available() -> bool:
 
 
 _LEADING_BADGE_RE = re.compile(r"^\s*[\(\[]\d+[\)\]]\s*")
+_YOUTUBE_TOPIC_RE = re.compile(r"\s*-\s*topic\s*$", re.IGNORECASE)
+_GENERIC_SMTC_ARTISTS = frozenset(
+    {
+        "",
+        "youtube",
+        "youtube music",
+        "chrome",
+        "google chrome",
+        "helium",
+        "microsoft edge",
+        "edge",
+        "firefox",
+        "brave",
+        "opera",
+        "opera gx",
+        "vimeo",
+        "twitch",
+        "soundcloud",
+    }
+)
 SESSION_STALE_GRACE_SEC = 15.0
 SMTC_CALL_TIMEOUT_SEC = 1.5
+
+
+@dataclass(slots=True)
+class SmtcSessionInfo:
+    """Thread-safe snapshot of an active Windows SMTC media session."""
+
+    app_id: str
+    title: str
+    artist: str
+    album: str = ""
+    is_playing: Optional[bool] = None
+    live_pos_sec: Optional[float] = None
+    end_sec: float = 0.0
+    pos_mono_ts: float = 0.0
+
+    def estimated_pos_now(self, now_mono: Optional[float] = None) -> Optional[float]:
+        """Return the live playback position adjusted for elapsed wall time since last poll."""
+        if self.live_pos_sec is None:
+            return None
+        pos = max(0.0, float(self.live_pos_sec))
+        if self.is_playing is True and self.pos_mono_ts > 0.0:
+            now = now_mono if now_mono is not None else time.monotonic()
+            pos += max(0.0, now - self.pos_mono_ts)
+        if self.end_sec > 0.0:
+            pos = min(pos, float(self.end_sec))
+        return pos
+
+
+def parse_smtc_metadata(raw_title: str, raw_artist: str) -> tuple[str, str]:
+    """Extract clean ``(title, artist)`` from raw Windows SMTC metadata (Spotify, YouTube, etc.)."""
+    title = _LEADING_BADGE_RE.sub("", (raw_title or "").strip()).strip()
+    artist = _YOUTUBE_TOPIC_RE.sub("", (raw_artist or "").strip()).strip()
+
+    # YouTube browser tabs often put "Artist - Song Title (Official Video)" in title with generic artist
+    if artist.lower() in _GENERIC_SMTC_ARTISTS and " - " in title:
+        left, right = title.split(" - ", 1)
+        left, right = left.strip(), right.strip()
+        if left and right:
+            artist = left
+            title = right
+
+    title = clean_track_title(title) or title
+    return title, artist
+
+
+def read_smtc_thumbnail_bytes(app_id: str, timeout_sec: float = 1.5) -> bytes:
+    """Read PNG/JPEG cover art bytes directly from a Windows SMTC session's thumbnail stream."""
+    if not app_id or not is_smtc_available():
+        return b""
+
+    async def _fetch() -> bytes:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+        )
+        from winrt.windows.storage.streams import DataReader
+
+        manager = await asyncio.wait_for(SessionManager.request_async(), timeout=timeout_sec)
+        sessions = list(manager.get_sessions() or [])
+        base_app_id = app_id.split("#", 1)[0]
+        target = None
+        for s in sessions:
+            sid = str(getattr(s, "source_app_user_model_id", "") or "")
+            if sid == app_id or sid == base_app_id:
+                target = s
+                break
+        if target is None:
+            return b""
+        props = await asyncio.wait_for(
+            target.try_get_media_properties_async(), timeout=timeout_sec
+        )
+        if props is None or props.thumbnail is None:
+            return b""
+        stream = await asyncio.wait_for(props.thumbnail.open_read_async(), timeout=timeout_sec)
+        size = int(getattr(stream, "size", 0) or 0)
+        if size <= 0 or size > 4 * 1024 * 1024:
+            return b""
+        reader = DataReader(stream)
+        await asyncio.wait_for(reader.load_async(size), timeout=timeout_sec)
+        buf = bytearray(size)
+        reader.read_bytes(buf)
+        return bytes(buf)
+
+    try:
+        return asyncio.run(_fetch())
+    except Exception as exc:
+        logger.debug("SMTC thumbnail read skipped for %s: %s", app_id, exc)
+        return b""
 
 
 def _norm_media_text(text: str) -> str:
@@ -214,6 +322,10 @@ def detect_smtc_seek_delta(
             return None
         delta = d_paused if abs(d_paused) < abs(d_playing) else d_playing
 
+    # Always catch explicit restart-to-zero seeks (e.g. clicking 0:00 from 0:01.6)
+    if curr_pos <= 0.6 and prev_pos >= 1.4:
+        return round(curr_pos - prev_pos, 2)
+
     if abs(delta) >= float(threshold_sec):
         return round(delta, 2)
     return None
@@ -247,16 +359,20 @@ class WindowsMediaObserver(QObject):
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._snapshot_lock = threading.Lock()
-        # app_id -> (title, artist, is_playing)
-        self._sessions_snapshot: dict[str, tuple[str, str, Optional[bool]]] = {}
+        # app_id -> SmtcSessionInfo
+        self._sessions_snapshot: dict[str, SmtcSessionInfo] = {}
 
-    def get_sessions_snapshot(self) -> list[tuple[str, str, str, Optional[bool]]]:
-        """Return a thread-safe snapshot of active SMTC sessions as ``(app_id, title, artist, is_playing)``."""
+    def get_sessions_snapshot(self) -> list[SmtcSessionInfo]:
+        """Return a thread-safe snapshot of active SMTC sessions."""
         with self._snapshot_lock:
-            return [
-                (app_id, title, artist, is_playing)
-                for app_id, (title, artist, is_playing) in self._sessions_snapshot.items()
-            ]
+            return list(self._sessions_snapshot.values())
+
+    def get_session_by_id(self, app_id: str) -> Optional[SmtcSessionInfo]:
+        """Return the latest snapshot for ``app_id``, or ``None`` if absent."""
+        if not app_id:
+            return None
+        with self._snapshot_lock:
+            return self._sessions_snapshot.get(app_id)
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
@@ -335,7 +451,7 @@ class WindowsMediaObserver(QObject):
 
                     active_ids: set[str] = set()
                     seen_app_counts: dict[str, int] = {}
-                    live_snapshot: dict[str, tuple[str, str, Optional[bool]]] = {}
+                    live_snapshot: dict[str, SmtcSessionInfo] = {}
                     now_mono = time.monotonic()
                     now_utc = datetime.now(timezone.utc)
 
@@ -352,6 +468,7 @@ class WindowsMediaObserver(QObject):
 
                             title = ""
                             artist = ""
+                            album = ""
                             props_ok = False
                             try:
                                 props = await asyncio.wait_for(
@@ -361,6 +478,7 @@ class WindowsMediaObserver(QObject):
                                 if props is not None:
                                     title = (props.title or "").strip()
                                     artist = (props.artist or "").strip()
+                                    album = (getattr(props, "album_title", "") or "").strip()
                                     props_ok = True
                                 consecutive_prop_timeouts.pop(app_id, None)
                             except asyncio.TimeoutError:
@@ -388,8 +506,39 @@ class WindowsMediaObserver(QObject):
                             eff_title = title or (prev_key[0] if prev_key and not props_ok else "")
                             eff_artist = artist or (prev_key[1] if prev_key and not props_ok else "")
 
+                            # Read timeline up front so snapshots always carry accurate pos/end
+                            live_pos: Optional[float] = None
+                            end_sec = 0.0
+                            if is_playing is not None and eff_title:
+                                try:
+                                    tl = session.get_timeline_properties()
+                                    if tl is not None:
+                                        pos_td = getattr(tl, "position", None)
+                                        end_td = getattr(tl, "end_time", None)
+                                        upd_dt = getattr(tl, "last_updated_time", None)
+                                        pos_sec = pos_td.total_seconds() if pos_td is not None else 0.0
+                                        end_sec = end_td.total_seconds() if end_td is not None else 0.0
+                                        live_pos = compute_smtc_live_position(
+                                            position_sec=pos_sec,
+                                            end_sec=end_sec,
+                                            last_updated_utc=upd_dt,
+                                            is_playing=is_playing,
+                                            now_utc=now_utc,
+                                        )
+                                except Exception:
+                                    pass
+
                             if eff_title:
-                                live_snapshot[app_id] = (eff_title, eff_artist, is_playing)
+                                live_snapshot[app_id] = SmtcSessionInfo(
+                                    app_id=app_id,
+                                    title=eff_title,
+                                    artist=eff_artist,
+                                    album=album,
+                                    is_playing=is_playing,
+                                    live_pos_sec=live_pos,
+                                    end_sec=end_sec,
+                                    pos_mono_ts=now_mono if live_pos is not None else 0.0,
+                                )
                                 if app_id not in logged_apps:
                                     logged_apps.add(app_id)
                                     logger.info(
@@ -447,41 +596,23 @@ class WindowsMediaObserver(QObject):
                                     )
                                 session_playing[app_id] = is_playing
 
-                            # 3. Poll timeline position to detect forward/rewind seeks
-                            if not track_changed and is_playing is not None and eff_title:
-                                try:
-                                    tl = session.get_timeline_properties()
-                                    if tl is not None:
-                                        pos_td = getattr(tl, "position", None)
-                                        end_td = getattr(tl, "end_time", None)
-                                        upd_dt = getattr(tl, "last_updated_time", None)
-                                        pos_sec = pos_td.total_seconds() if pos_td is not None else 0.0
-                                        end_sec = end_td.total_seconds() if end_td is not None else 0.0
-                                        live_pos = compute_smtc_live_position(
-                                            position_sec=pos_sec,
-                                            end_sec=end_sec,
-                                            last_updated_utc=upd_dt,
-                                            is_playing=is_playing,
-                                            now_utc=now_utc,
+                            # 3. Detect forward/rewind seeks from timeline position
+                            if not track_changed and is_playing is not None and live_pos is not None and eff_title:
+                                prev_tl = session_timeline.get(app_id)
+                                if prev_tl is not None:
+                                    prev_pos, prev_mono, prev_tl_playing = prev_tl
+                                    delta = detect_smtc_seek_delta(
+                                        prev_pos=prev_pos,
+                                        curr_pos=live_pos,
+                                        dt_sec=now_mono - prev_mono,
+                                        prev_playing=prev_tl_playing,
+                                        curr_playing=is_playing,
+                                    )
+                                    if delta is not None:
+                                        self.media_seeked.emit(
+                                            delta, live_pos, eff_title, eff_artist, app_id
                                         )
-                                        if live_pos is not None:
-                                            prev_tl = session_timeline.get(app_id)
-                                            if prev_tl is not None:
-                                                prev_pos, prev_mono, prev_tl_playing = prev_tl
-                                                delta = detect_smtc_seek_delta(
-                                                    prev_pos=prev_pos,
-                                                    curr_pos=live_pos,
-                                                    dt_sec=now_mono - prev_mono,
-                                                    prev_playing=prev_tl_playing,
-                                                    curr_playing=is_playing,
-                                                )
-                                                if delta is not None:
-                                                    self.media_seeked.emit(
-                                                        delta, live_pos, eff_title, eff_artist, app_id
-                                                    )
-                                            session_timeline[app_id] = (live_pos, now_mono, is_playing)
-                                except Exception:
-                                    pass
+                                session_timeline[app_id] = (live_pos, now_mono, is_playing)
                         except Exception as exc:
                             logger.debug("SMTC session poll error: %s", exc)
                             continue

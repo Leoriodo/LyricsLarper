@@ -86,8 +86,11 @@ from ..history import HistoryEntry, HistoryStore
 from ..hotkey import GlobalHotkeyBridge
 from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
 from ..media_sync import (
+    SmtcSessionInfo,
     WindowsMediaObserver,
     is_same_smtc_track,
+    parse_smtc_metadata,
+    read_smtc_thumbnail_bytes,
     smtc_artist_matches_track,
     smtc_matches_track,
 )
@@ -680,6 +683,129 @@ class HistoryLyricsWorker(QThread):
             self.lyrics_loaded.emit(lyrics)
 
 
+class SmtcResolveWorker(QThread):
+    """Zero-Shazam instant track & synced-lyrics resolver powered by Windows SMTC metadata.
+
+    Falls back automatically to audio capture (Shazam + Vocal AI) whenever SMTC lacks a
+    timeline, LRCLIB has no synced match, or the media duration differs by >8s (e.g. a
+    YouTube music video with a long cinematic intro).
+    """
+
+    # track, capture_started_at, lyrics, cover_bytes, app_id, raw_title, raw_artist, is_playing
+    resolved = Signal(object, float, object, bytes, str, str, str, bool)
+    fallback_to_audio = Signal(str)
+
+    def __init__(
+        self,
+        observer: WindowsMediaObserver,
+        session_info: SmtcSessionInfo,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._observer = observer
+        self._info = session_info
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+
+        raw_title = self._info.title
+        raw_artist = self._info.artist
+        app_id = self._info.app_id
+        clean_t, clean_a = parse_smtc_metadata(raw_title, raw_artist)
+        if not clean_t or not clean_a:
+            self.fallback_to_audio.emit("SMTC metadata incomplete")
+            return
+
+        track = TrackInfo(
+            title=clean_t,
+            artist=clean_a,
+            album=self._info.album,
+            provider="SMTC",
+        )
+
+        # Fetch synced lyrics (cache -> LRCLIB) and SMTC cover art in parallel
+        lyrics = LyricsResult(source="none")
+        art_bytes = b""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lyrics_fut = pool.submit(LyricsFetcher().fetch, track, True)
+            thumb_fut = pool.submit(read_smtc_thumbnail_bytes, app_id)
+            try:
+                lyrics = lyrics_fut.result()
+            except Exception as exc:
+                logger.debug("SMTC lyrics fetch failed: %s", exc)
+            try:
+                art_bytes = thumb_fut.result()
+            except Exception:
+                art_bytes = b""
+
+        if self._cancel_event.is_set():
+            return
+
+        if not lyrics.is_synced:
+            self.fallback_to_audio.emit("No synced lyrics for SMTC metadata")
+            return
+
+        # Re-read the freshest SMTC timeline right before locking sync
+        fresh = self._observer.get_session_by_id(app_id)
+        if fresh is not None and is_same_smtc_track(fresh.title, fresh.artist, raw_title, raw_artist):
+            active_info = fresh
+        else:
+            active_info = self._info
+
+        now_mono = time.monotonic()
+        live_pos = active_info.estimated_pos_now(now_mono)
+        if live_pos is None:
+            self.fallback_to_audio.emit("SMTC session has no live timeline")
+            return
+
+        # Duration mismatch guard: catches YouTube music videos with long non-music intros/outros
+        smtc_end = float(active_info.end_sec or 0.0)
+        if smtc_end > 0.0 and track.duration_sec and abs(smtc_end - track.duration_sec) > 8.0:
+            logger.info(
+                "SMTC duration mismatch (player=%.1fs vs studio=%.1fs) for %s — falling back to audio",
+                smtc_end,
+                track.duration_sec,
+                track.display_name,
+            )
+            self.fallback_to_audio.emit("Video/studio duration differs — audio syncing")
+            return
+
+        if track.duration_sec is None and smtc_end > 0.0:
+            track.duration_sec = smtc_end
+
+        if not art_bytes and not self._cancel_event.is_set():
+            art_url = fetch_cover_art_url(track.title, track.artist)
+            if art_url:
+                track.cover_art_url = art_url
+                art_bytes = IdentifyWorker._download_cover_art(art_url)
+
+        if self._cancel_event.is_set():
+            return
+
+        track.match_offset = round(live_pos, 3)
+        logger.info(
+            "SMTC instant resolve (0 Shazam calls): %s @ %.2fs (%s)",
+            track.display_name,
+            live_pos,
+            lyrics.source,
+        )
+        self.resolved.emit(
+            track,
+            now_mono,
+            lyrics,
+            art_bytes,
+            app_id,
+            raw_title,
+            raw_artist,
+            active_info.is_playing is not False,
+        )
+
+
 class MainWindow(QWidget):
     """Frameless dark translucent LyricsLarper window with tray icon, history, themes & Overlay Mode."""
 
@@ -746,6 +872,8 @@ class MainWindow(QWidget):
         # Recognition & sync state
         self._identify_lock = threading.Lock()
         self._worker: Optional[IdentifyWorker] = None
+        self._smtc_resolve_worker: Optional[SmtcResolveWorker] = None
+        self._smtc_fallback_pending: bool = False
         self._history_worker: Optional[HistoryLyricsWorker] = None
         self._current_track: Optional[TrackInfo] = None
         self._capture_started_at: float = 0.0
@@ -755,6 +883,7 @@ class MainWindow(QWidget):
         self._auto_spot_cooldown_until: float = 0.0
         self._bound_smtc_app_id: Optional[str] = None
         self._bound_smtc_track: Optional[tuple[str, str]] = None
+        self._smtc_intro_offset: Optional[float] = None
         self._pending_skip_track: Optional[tuple[str, str]] = None
         self._pending_skip_app_id: Optional[str] = None
         self._pending_skip_waiting_play: bool = False
@@ -2143,6 +2272,9 @@ class MainWindow(QWidget):
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._worker.wait(1500)
+        if self._smtc_resolve_worker is not None and self._smtc_resolve_worker.isRunning():
+            self._smtc_resolve_worker.request_cancel()
+            self._smtc_resolve_worker.wait(1500)
         if self._history_worker is not None and self._history_worker.isRunning():
             self._history_worker.wait(1500)
         if hasattr(self, "_lyrics_picker_panel"):
@@ -2195,6 +2327,7 @@ class MainWindow(QWidget):
             self._smtc_skip_timer.stop()
             self._bound_smtc_app_id = None
             self._bound_smtc_track = None
+            self._smtc_intro_offset = None
             self._pending_skip_track = None
             self._pending_skip_app_id = None
             self._pending_skip_waiting_play = False
@@ -2313,6 +2446,7 @@ class MainWindow(QWidget):
         self._smtc_skip_timer.stop()
         self._bound_smtc_app_id = None
         self._bound_smtc_track = None
+        self._smtc_intro_offset = None
         self._pending_skip_track = None
         self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
@@ -2436,19 +2570,29 @@ class MainWindow(QWidget):
         worker.start()
 
     def cancel_identify(self) -> None:
-        """Abort an in-progress audio capture cleanly."""
+        """Abort an in-progress audio capture or SMTC resolve cleanly."""
         self._smtc_skip_timer.stop()
         self._pending_skip_track = None
         self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
+        self._smtc_fallback_pending = False
+        if self._smtc_resolve_worker is not None and self._smtc_resolve_worker.isRunning():
+            self._smtc_resolve_worker.request_cancel()
+            self._set_status("Capture cancelled")
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._set_status("Capture cancelled")
 
-    def _bind_smtc_session_for_track(self, track: TrackInfo, source_used: str) -> None:
-        """Bind the currently playing SMTC session to ``track`` for reliable pause/seek/skip tracking."""
+    def _bind_smtc_session_for_track(
+        self,
+        track: TrackInfo,
+        source_used: str,
+        capture_started_at: float = 0.0,
+    ) -> None:
+        """Bind the currently playing SMTC session to ``track`` and anchor its intro offset."""
         self._bound_smtc_app_id = None
         self._bound_smtc_track = None
+        self._smtc_intro_offset = None
         observer = getattr(self, "_media_observer", None)
         if observer is None or not self._settings.auto_media_sync:
             return
@@ -2456,29 +2600,49 @@ class MainWindow(QWidget):
         if not sessions:
             return
 
+        chosen: Optional[SmtcSessionInfo] = None
         # 1. Exact/fuzzy title match (prefer currently playing session)
         for playing_pref in (True, None, False):
-            for app_id, title, artist, is_playing in sessions:
-                if is_playing is playing_pref and smtc_matches_track(title, artist, track):
-                    self._bound_smtc_app_id = app_id
-                    self._bound_smtc_track = (title, artist)
-                    logger.info("SMTC bound to session [%s]: '%s' (%s)", app_id, title, artist)
-                    return
+            for info in sessions:
+                if info.is_playing is playing_pref and smtc_matches_track(
+                    info.title, info.artist, track
+                ):
+                    chosen = info
+                    break
+            if chosen is not None:
+                break
 
         # 2. Fallback for System Audio: if a currently playing SMTC session matches the artist
         #    (e.g. YouTube album upload or differently titled version), bind to it.
-        if source_used == "system":
-            for app_id, title, artist, is_playing in sessions:
-                if is_playing is True and smtc_artist_matches_track(title, artist, track):
-                    self._bound_smtc_app_id = app_id
-                    self._bound_smtc_track = (title, artist)
-                    logger.info(
-                        "SMTC artist-bound to playing session [%s]: '%s' (%s)",
-                        app_id,
-                        title,
-                        artist,
-                    )
-                    return
+        if chosen is None and source_used == "system":
+            for info in sessions:
+                if info.is_playing is True and smtc_artist_matches_track(
+                    info.title, info.artist, track
+                ):
+                    chosen = info
+                    break
+
+        if chosen is None:
+            return
+
+        self._bound_smtc_app_id = chosen.app_id
+        self._bound_smtc_track = (chosen.title, chosen.artist)
+
+        now_mono = time.monotonic()
+        smtc_pos = chosen.estimated_pos_now(now_mono)
+        if smtc_pos is not None and capture_started_at > 0.0:
+            song_time_now = max(0.0, track.match_offset + (now_mono - capture_started_at))
+            intro_offset = song_time_now - smtc_pos
+            # Snap tiny (<2.5s) audio/metadata jitter to 0.0 so studio tracks stay 1:1 with SMTC
+            self._smtc_intro_offset = 0.0 if abs(intro_offset) <= 2.5 else round(intro_offset, 2)
+
+        logger.info(
+            "SMTC bound to session [%s]: '%s' (%s) [intro_offset=%s]",
+            chosen.app_id,
+            chosen.title,
+            chosen.artist,
+            f"{self._smtc_intro_offset:+.2f}s" if self._smtc_intro_offset is not None else "none",
+        )
 
     def _on_track_identified(
         self,
@@ -2492,7 +2656,7 @@ class MainWindow(QWidget):
         self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
         self._current_track = track
-        self._bind_smtc_session_for_track(track, source_used)
+        self._bind_smtc_session_for_track(track, source_used, capture_started_at=capture_started_at)
         self._capture_started_at = capture_started_at
         self._user_nudge_sec = self._nudge_store.get(track)
         self._is_paused = False
@@ -2810,7 +2974,10 @@ class MainWindow(QWidget):
         self._pending_skip_app_id = app_id or self._bound_smtc_app_id
         self._smtc_skip_retry_count = 0
 
-        # Abort any in-flight capture of a skipped-past track so Shazam quota isn't wasted
+        # Abort any in-flight capture or SMTC resolve of a skipped-past track
+        self._smtc_fallback_pending = False
+        if self._smtc_resolve_worker is not None and self._smtc_resolve_worker.isRunning():
+            self._smtc_resolve_worker.request_cancel()
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
 
@@ -2833,17 +3000,17 @@ class MainWindow(QWidget):
             return
 
         self._pending_skip_waiting_play = False
-        self._set_status("Track skipped → spotting new song...")
+        self._set_status("Track skipped → loading new song...")
         logger.info(
-            "SMTC track skipped [%s]: '%s' (%s) -> '%s' (%s) (auto-spotting in 1.6s)",
+            "SMTC track skipped [%s]: '%s' (%s) -> '%s' (%s) (auto-resolving in 0.9s)",
             app_id,
             prev_title,
             prev_artist,
             new_title,
             new_artist,
         )
-        # Debounce rapid consecutive skips (A -> B -> C) & let the new track's audio start flowing
-        self._smtc_skip_timer.start(1600)
+        # Debounce rapid consecutive skips (A -> B -> C) & let the player update its timeline
+        self._smtc_skip_timer.start(900)
 
     def _execute_smtc_skip_identify(self) -> None:
         if self._demo_mode or self._quitting:
@@ -2852,19 +3019,104 @@ class MainWindow(QWidget):
             self._pending_skip_track = None
             self._pending_skip_app_id = None
             return
-        if self._worker is not None and self._worker.isRunning():
+        worker_busy = (self._worker is not None and self._worker.isRunning()) or (
+            self._smtc_resolve_worker is not None and self._smtc_resolve_worker.isRunning()
+        )
+        if worker_busy:
             if self._smtc_skip_retry_count < 12:
                 self._smtc_skip_retry_count += 1
                 self._smtc_skip_timer.start(250)
             return
         self._smtc_skip_retry_count = 0
         self._auto_spot_cooldown_until = time.monotonic() + 8.0
+
+        # Try zero-Shazam direct SMTC resolution first when we have a live session snapshot
+        observer = getattr(self, "_media_observer", None)
+        session_info: Optional[SmtcSessionInfo] = None
+        if observer is not None and self._pending_skip_app_id:
+            session_info = observer.get_session_by_id(self._pending_skip_app_id)
+        if (
+            session_info is not None
+            and session_info.title
+            and session_info.live_pos_sec is not None
+            and self._identify_lock.acquire(blocking=False)
+        ):
+            self._set_listening_visuals(True)
+            self._set_status(f"Syncing {session_info.title}...")
+            resolver = SmtcResolveWorker(observer, session_info, parent=self)
+            resolver.resolved.connect(self._on_smtc_resolved)
+            resolver.fallback_to_audio.connect(self._on_smtc_resolve_fallback)
+            resolver.finished.connect(self._on_smtc_resolve_finished)
+            self._smtc_resolve_worker = resolver
+            resolver.start()
+            return
+
         self.trigger_identify()
+
+    def _on_smtc_resolved(
+        self,
+        track: TrackInfo,
+        capture_started_at: float,
+        lyrics: LyricsResult,
+        cover_bytes: bytes,
+        app_id: str,
+        raw_title: str,
+        raw_artist: str,
+        is_playing: bool,
+    ) -> None:
+        self._smtc_skip_timer.stop()
+        self._pending_skip_track = None
+        self._pending_skip_app_id = None
+        self._pending_skip_waiting_play = False
+
+        self._current_track = track
+        self._capture_started_at = capture_started_at
+        self._user_nudge_sec = self._nudge_store.get(track)
+        self._bound_smtc_app_id = app_id
+        self._bound_smtc_track = (raw_title, raw_artist)
+        self._smtc_intro_offset = 0.0
+        self._is_paused = False
+        self._update_pause_button()
+
+        self._history_store.add(track, source="smtc")
+        if self._content_stack.currentIndex() == self._VIEW_HISTORY:
+            self._refresh_history_panel()
+
+        self._update_track_header(track)
+        self._update_offset_badge()
+        self._set_sync_controls_enabled(True)
+        self.set_active_view(self._VIEW_LYRICS)
+
+        if cover_bytes:
+            self._on_cover_art_loaded(cover_bytes)
+        self._on_lyrics_loaded(lyrics)
+        self._on_toast_ready(track, cover_bytes)
+
+        if is_playing:
+            if not self._sync_timer.isActive():
+                self._sync_timer.start()
+            self._on_sync_tick()
+        else:
+            self.set_sync_paused(True)
+
+    def _on_smtc_resolve_fallback(self, reason: str) -> None:
+        logger.info("SMTC direct resolve skipped (%s) — falling back to audio capture", reason)
+        self._smtc_fallback_pending = True
+
+    def _on_smtc_resolve_finished(self) -> None:
+        self._set_listening_visuals(False)
+        self._smtc_resolve_worker = None
+        if self._identify_lock.locked():
+            self._identify_lock.release()
+        if getattr(self, "_smtc_fallback_pending", False):
+            self._smtc_fallback_pending = False
+            if not self._quitting and not self._smtc_skip_timer.isActive():
+                self.trigger_identify()
 
     def _on_smtc_seeked(
         self,
         delta_sec: float,
-        _new_pos_sec: float,
+        new_pos_sec: float,
         smtc_title: str = "",
         smtc_artist: str = "",
         app_id: str = "",
@@ -2883,10 +3135,21 @@ class MainWindow(QWidget):
             return
 
         now = time.monotonic()
-        if self._is_paused:
+        # Use absolute SMTC position anchored by _smtc_intro_offset so repeated scrubs
+        # NEVER accumulate drift (e.g. clicking 0:00 always lands cleanly on 0:00).
+        if self._smtc_intro_offset is not None:
+            target = max(0.0, float(new_pos_sec) + self._smtc_intro_offset)
+        elif float(new_pos_sec) <= 1.2 and delta_sec < -1.0:
+            target = 0.0
+        elif self._is_paused:
             target = max(0.0, self._paused_at_time + delta_sec)
-            if self._current_track.duration_sec:
-                target = min(target, self._current_track.duration_sec)
+        else:
+            target = max(0.0, self._current_playback_time() + delta_sec)
+
+        if self._current_track.duration_sec:
+            target = min(target, self._current_track.duration_sec)
+
+        if self._is_paused:
             self._paused_at_time = target
             if self._status_label.text() == "Track ended":
                 self.set_sync_paused(False)
@@ -2894,10 +3157,6 @@ class MainWindow(QWidget):
                 self._timer_label.setText(format_timestamp(target))
                 self._lyrics_widget.update_time(target)
         else:
-            cur_time = self._current_playback_time()
-            target = max(0.0, cur_time + delta_sec)
-            if self._current_track.duration_sec:
-                target = min(target, self._current_track.duration_sec)
             # Adjust capture_started_at directly so the user's manual +/-0.5s nudge stays intact
             self._capture_started_at = (
                 now + self._current_track.match_offset + self._user_nudge_sec - target
@@ -2905,8 +3164,9 @@ class MainWindow(QWidget):
             self._on_sync_tick()
 
         logger.info(
-            "Auto-synced SMTC seek (%+.1fs) -> %s for %s",
+            "Auto-synced SMTC seek (%+.1fs, pos=%.1fs) -> %s for %s",
             delta_sec,
+            new_pos_sec,
             format_timestamp(target),
             self._current_track.display_name,
         )

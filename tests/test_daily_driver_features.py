@@ -35,6 +35,7 @@ from lyricslarper.media_sync import (
     compute_smtc_live_position,
     detect_smtc_seek_delta,
     is_same_smtc_track,
+    parse_smtc_metadata,
     smtc_matches_track,
 )
 from lyricslarper.models import LyricLine, LyricsResult, TrackInfo
@@ -449,13 +450,19 @@ class TestSmtcTrackSkipAutoDetection:
             _current_track=TrackInfo(title="7 Years", artist="Lukas Graham"),
             _bound_smtc_app_id=None,
             _bound_smtc_track=None,
+            _smtc_intro_offset=0.0,
             _pending_skip_track=None,
             _pending_skip_app_id=None,
             _pending_skip_waiting_play=False,
             _smtc_skip_retry_count=0,
             _smtc_skip_timer=FakeTimer(),
             _worker=None,
+            _smtc_resolve_worker=None,
+            _smtc_fallback_pending=False,
             _is_paused=False,
+            _paused_at_time=0.0,
+            _capture_started_at=1000.0,
+            _user_nudge_sec=0.0,
             _auto_spot_cooldown_until=0.0,
             _set_status=lambda msg: statuses.append(msg),
             trigger_identify=lambda: triggered.append(True),
@@ -474,6 +481,9 @@ class TestSmtcTrackSkipAutoDetection:
         stub._on_smtc_track_changed = MainWindow._on_smtc_track_changed.__get__(stub)
         stub._on_smtc_playback_changed = MainWindow._on_smtc_playback_changed.__get__(stub)
         stub._execute_smtc_skip_identify = MainWindow._execute_smtc_skip_identify.__get__(stub)
+        stub._on_smtc_seeked = MainWindow._on_smtc_seeked.__get__(stub)
+        stub._current_playback_time = MainWindow._current_playback_time.__get__(stub)
+        stub._on_sync_tick = lambda: None
         return stub
 
     def test_compact_alnum_matching_handles_punctuation_and_spacing_variants(self) -> None:
@@ -508,13 +518,47 @@ class TestSmtcTrackSkipAutoDetection:
         win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", True)
 
         assert win._smtc_skip_timer.isActive() is True
-        assert win._smtc_skip_timer.last_ms == 1600
+        assert win._smtc_skip_timer.last_ms == 900
         assert win._pending_skip_track == ("Mama Said", "Lukas Graham")
         assert win._is_paused is True
 
         # Firing debounce triggers identification cleanly
         win._execute_smtc_skip_identify()
         assert len(win._triggered) == 1
+
+    def test_parse_smtc_metadata_handles_youtube_topic_and_artist_dash_title(self) -> None:
+        assert parse_smtc_metadata("(2) Lukas Graham - 7 Years [Official Music Video]", "YouTube") == (
+            "7 Years",
+            "Lukas Graham",
+        )
+        assert parse_smtc_metadata("Milagrosa", "Milo j - Topic") == ("Milagrosa", "Milo j")
+        assert parse_smtc_metadata("No soy Eterno", "Bizarrap y Milo j") == (
+            "No soy Eterno",
+            "Bizarrap y Milo j",
+        )
+
+    def test_absolute_smtc_seek_never_drifts_and_zero_lands_on_zero(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._current_track = TrackInfo(title="Milagrosa", artist="Milo j", duration_sec=175.0)
+        win._smtc_intro_offset = 0.0
+
+        # Simulate rapid chaotic scrubbing with drifted relative deltas, then jump to 0:00
+        win._on_smtc_seeked(+107.5, 118.0, "Milagrosa", "Milo j")
+        assert abs(win._current_playback_time() - 118.0) < 0.25
+
+        # Even if relative delta (-68.3s) doesn't match 118.0s, absolute new_pos_sec=0.0 lands on 0:00!
+        win._on_smtc_seeked(-68.3, 0.0, "Milagrosa", "Milo j")
+        assert win._current_playback_time() < 0.25
+        assert win._statuses[-1] == "Synced seek → 0:00"
+
+        # Music video with a 15s intro offset: seeking video to 1:00 syncs lyrics to 0:45
+        win._smtc_intro_offset = -15.0
+        win._on_smtc_seeked(+60.0, 60.0, "Milagrosa", "Milo j")
+        assert abs(win._current_playback_time() - 45.0) < 0.25
+        assert win._statuses[-1] == "Synced seek → 0:45"
+
+        # Restart-to-zero from 1.6s is caught even below the 2.0s normal threshold
+        assert detect_smtc_seek_delta(1.6, 0.0, dt_sec=0.5, prev_playing=True, curr_playing=True) == -1.6
 
     def test_smtc_skip_ignores_unrelated_background_video(self) -> None:
         win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
