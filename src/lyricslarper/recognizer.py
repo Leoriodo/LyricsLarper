@@ -329,6 +329,7 @@ def recognize_with_fallback(
     timeout_sec: float = 9.0,
     prefer_side_channel_if_voice: bool = False,
     allow_extra_shazam_retry: bool = True,
+    precomputed_side_wav: Optional[str] = None,
 ) -> tuple[Optional[TrackInfo], Optional[LyricsResult]]:
     """Run Shazam first (respecting 429 cooldown), then fall back to free local Vocal-to-Lyrics AI.
 
@@ -354,7 +355,12 @@ def recognize_with_fallback(
         # over stereo music, spend our single Stage-2 Shazam call on the voice-cancelled L-R mix.
         used_side_as_primary = False
         if prefer_side_channel_if_voice:
-            side_wav = create_side_channel_wav(wav_path, require_mono_dominance=True)
+            owns_side = precomputed_side_wav is None
+            side_wav = (
+                precomputed_side_wav
+                if precomputed_side_wav is not None
+                else create_side_channel_wav(wav_path, require_mono_dominance=True)
+            )
             if side_wav is not None:
                 used_side_as_primary = True
                 try:
@@ -379,7 +385,8 @@ def recognize_with_fallback(
                         raise
                     logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
                 finally:
-                    cleanup_wav_file(side_wav)
+                    if owns_side:
+                        cleanup_wav_file(side_wav)
 
         if not used_side_as_primary and shazam_rate_err is None:
             if on_stage is not None:
@@ -409,7 +416,12 @@ def recognize_with_fallback(
             and shazam_rate_err is None
             and not is_shazam_rate_limited()
         ):
-            side_wav = create_side_channel_wav(wav_path)
+            owns_side = precomputed_side_wav is None
+            side_wav = (
+                precomputed_side_wav
+                if precomputed_side_wav is not None
+                else create_side_channel_wav(wav_path)
+            )
             if side_wav is not None:
                 try:
                     if on_stage is not None:
@@ -433,7 +445,8 @@ def recognize_with_fallback(
                         raise
                     logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
                 finally:
-                    cleanup_wav_file(side_wav)
+                    if owns_side:
+                        cleanup_wav_file(side_wav)
 
     if cancel_event is not None and cancel_event.is_set():
         return (None, None)

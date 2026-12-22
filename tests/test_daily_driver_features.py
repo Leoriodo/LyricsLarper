@@ -15,6 +15,7 @@ if str(SRC_DIR) not in sys.path:
 
 from lyricslarper.audio import (
     DEFAULT_SILENCE_RMS_THRESHOLD,
+    LiveAudioRecorder,
     cleanup_wav_file,
     create_side_channel_wav,
     downmix_int16_to_stereo,
@@ -152,6 +153,38 @@ class TestSurroundDownmix:
             wf.setframerate(sr)
             wf.writeframes(pure_mono.tobytes())
         assert create_side_channel_wav(str(mono_wav)) is None
+
+    def test_live_recorder_float32_side_wav_cancels_30db_louder_discord_over_quiet_browser(self) -> None:
+        import wave
+
+        sr = 48000
+        t = np.linspace(0, 0.25, sr // 4, endpoint=False, dtype=np.float32)
+        # Discord voice 30+ dB louder (0.50) than whisper-quiet stereo browser music (0.004)
+        loud_discord = 0.50 * np.sin(2 * np.pi * 280.0 * t)
+        quiet_music = 0.004 * np.sin(2 * np.pi * 880.0 * t)
+        left = (loud_discord + quiet_music).astype(np.float32)
+        right = (loud_discord - quiet_music).astype(np.float32)
+        stereo_f32 = np.stack((left, right), axis=1).reshape(-1).astype(np.float32)
+
+        rec = LiveAudioRecorder()
+        rec._is_float32 = True
+        rec._channels = 2
+        rec._sample_rate = sr
+        rec._chunks = [stereo_f32.tobytes()]
+
+        side_path = rec.snapshot_side_wav(require_mono_dominance=True)
+        assert side_path is not None
+        try:
+            with wave.open(side_path, "rb") as wf:
+                samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+            # Dominant surviving signal must be the 880Hz quiet browser music, boosted cleanly!
+            spectrum = np.abs(np.fft.rfft(samples))
+            freqs = np.fft.rfftfreq(samples.size, d=1.0 / sr)
+            peak_freq = float(freqs[int(np.argmax(spectrum))])
+            assert abs(peak_freq - 880.0) < 15.0
+            assert float(np.max(np.abs(samples))) > 20000.0
+        finally:
+            cleanup_wav_file(side_path)
 
 
 class TestLyricsNormalizationAndSearch:

@@ -532,12 +532,15 @@ class IdentifyWorker(QThread):
                         return
 
                     snap = recorder.snapshot_wav()
+                    side_wav: Optional[str] = None
                     try:
                         if snap.is_silent:
                             note = snap.status_note or "Play music on your active output device and try again."
                             self.failed.emit("No audio detected", note)
                             return
 
+                        # Extract lossless float32 L-R voice-cancelled WAV directly from RAM buffer
+                        side_wav = recorder.snapshot_side_wav(require_mono_dominance=early_checked)
                         track, pre_lyrics = recognize_with_fallback(
                             snap.wav_path,
                             config=self._recognition_config,
@@ -547,12 +550,14 @@ class IdentifyWorker(QThread):
                             timeout_sec=8.0,
                             prefer_side_channel_if_voice=early_checked,
                             allow_extra_shazam_retry=not early_checked,
+                            precomputed_side_wav=side_wav,
                         )
                         matched_started_at = snap.capture_started_at
                         matched_note = snap.status_note
                         matched_source = snap.source_used.value
                     finally:
                         cleanup_wav_file(snap.wav_path)
+                        cleanup_wav_file(side_wav)
 
             if self._cancel_event.is_set():
                 return

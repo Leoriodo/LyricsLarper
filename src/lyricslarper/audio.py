@@ -403,14 +403,16 @@ def create_side_channel_wav(
     mid_rms = float(np.sqrt(np.mean(mid * mid)))
     side_rms = float(np.sqrt(np.mean(side * side)))
 
-    # Skip pure/near-mono recordings where L-R is just silence or codec noise
-    if side_rms < 0.004 or (full_rms > 1e-6 and (side_rms / full_rms) < 0.05):
+    # Skip pure digital mono where L == R (e.g. mono recordings with zero stereo width).
+    # Do NOT reject low side_rms/full_rms ratios: loud mono Discord over quiet stereo music
+    # naturally has a small side/full ratio and is the exact case L-R rescues!
+    if side_rms < 0.0003:
         return None
 
-    if require_mono_dominance and (mid_rms / max(side_rms, 1e-6)) < 2.2:
+    if require_mono_dominance and (mid_rms / max(side_rms, 1e-6)) < 1.8:
         return None
 
-    norm_pcm, _, _, _ = normalize_float32_to_int16(side, channels=1, max_gain_db=36.0)
+    norm_pcm, _, _, _ = normalize_float32_to_int16(side, channels=1, max_gain_db=54.0)
     if not norm_pcm:
         return None
 
@@ -668,6 +670,73 @@ class LiveAudioRecorder:
             source_used=self.source_used,
             status_note=self.status_note,
         )
+
+    def snapshot_side_wav(self, require_mono_dominance: bool = False) -> Optional[str]:
+        """Extract lossless 32-bit float ``(L - R)`` mono-voice-cancelled WAV directly from RAM.
+
+        Subtracting ``L - R`` in float32 *before* 16-bit quantization completely cancels loud
+        mono Discord voices (even 30+ dB louder than quiet browser music) without quantization
+        noise, then boosts the surviving stereo music up to +54 dB.
+        """
+        with self._chunks_lock:
+            raw_bytes = b"".join(self._chunks)
+        if not raw_bytes:
+            return None
+
+        if self._is_float32:
+            usable = len(raw_bytes) - (len(raw_bytes) % 4)
+            if usable <= 0:
+                return None
+            flt = np.frombuffer(raw_bytes[:usable], dtype=np.float32)
+            stereo_flt, out_ch = downmix_float32_to_stereo(flt, self._channels)
+        else:
+            int16_bytes, out_ch = downmix_int16_to_stereo(raw_bytes, self._channels)
+            usable = len(int16_bytes) - (len(int16_bytes) % 2)
+            if usable <= 0:
+                return None
+            stereo_flt = (
+                np.frombuffer(int16_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+            )
+
+        if out_ch != 2 or stereo_flt.size < 4:
+            return None
+
+        usable_frames = stereo_flt.size - (stereo_flt.size % 2)
+        frames = np.nan_to_num(
+            stereo_flt[:usable_frames].reshape(-1, 2),
+            nan=0.0,
+            posinf=1.0,
+            neginf=-1.0,
+        )
+        mid = (frames[:, 0] + frames[:, 1]) * 0.5
+        side = (frames[:, 0] - frames[:, 1]) * 0.5
+        mid_rms = float(np.sqrt(np.mean(mid * mid)))
+        side_rms = float(np.sqrt(np.mean(side * side)))
+
+        if side_rms < DEFAULT_SILENCE_RMS_THRESHOLD:
+            return None
+        if require_mono_dominance and (mid_rms / max(side_rms, 1e-6)) < 1.8:
+            return None
+
+        norm_pcm, _, _, gain_db = normalize_float32_to_int16(side, channels=1, max_gain_db=54.0)
+        if not norm_pcm:
+            return None
+
+        fd, out_path = tempfile.mkstemp(prefix="lyricslarper_side_", suffix=".wav")
+        os.close(fd)
+        try:
+            _write_wav_int16(out_path, norm_pcm, channels=1, sample_rate=self._sample_rate)
+            logger.info(
+                "Prepared float32 L-R side channel: mid_rms=%.4f side_rms=%.4f ratio=%.1fx gain=+%.1fdB",
+                mid_rms,
+                side_rms,
+                mid_rms / max(side_rms, 1e-6),
+                gain_db,
+            )
+            return out_path
+        except Exception:
+            cleanup_wav_file(out_path)
+            return None
 
     def stop(self) -> None:
         if self._proctap is not None:
