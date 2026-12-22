@@ -36,6 +36,28 @@ class ShazamRateLimitError(RuntimeError):
 
 _SHAZAM_COOLDOWN_UNTIL: float = 0.0
 _SHAZAM_NEXT_ALLOWED_AT: float = 0.0
+_SHAZAM_RECENT_CALLS: list[float] = []
+
+
+def record_shazam_call() -> None:
+    """Record a Shazam API request timestamp for sliding-window budget control."""
+    now = time.monotonic()
+    _SHAZAM_RECENT_CALLS.append(now)
+    cutoff = now - 35.0
+    while _SHAZAM_RECENT_CALLS and _SHAZAM_RECENT_CALLS[0] < cutoff:
+        _SHAZAM_RECENT_CALLS.pop(0)
+
+
+def should_skip_early_shazam_probe() -> bool:
+    """Skip the 4s early-exit probe when we already made >=2 Shazam calls in the last 35s.
+
+    Prevents rapid manual retries from burning Shazam's per-minute IP budget (4 calls in 25s).
+    """
+    if is_shazam_rate_limited():
+        return True
+    now = time.monotonic()
+    recent = [ts for ts in _SHAZAM_RECENT_CALLS if ts >= now - 35.0]
+    return len(recent) >= 2
 
 
 def record_shazam_rate_limit(cooldown_sec: float = 25.0) -> None:
@@ -67,10 +89,11 @@ def is_shazam_rate_limited() -> bool:
 
 
 def reset_shazam_cooldown() -> None:
-    """Clear Shazam cooldown and retry spacing (mainly for unit tests)."""
+    """Clear Shazam cooldown, retry spacing, and recent call history (mainly for unit tests)."""
     global _SHAZAM_COOLDOWN_UNTIL, _SHAZAM_NEXT_ALLOWED_AT
     _SHAZAM_COOLDOWN_UNTIL = 0.0
     _SHAZAM_NEXT_ALLOWED_AT = 0.0
+    _SHAZAM_RECENT_CALLS.clear()
 
 
 @dataclass
@@ -196,6 +219,7 @@ async def recognize_wav_async(
     shazam = Shazam(http_client=fast_client)
     task: Optional[asyncio.Task[dict[str, Any]]] = None
     try:
+        record_shazam_call()
         task = asyncio.create_task(shazam.recognize(wav_path))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(2.0, float(timeout_sec))

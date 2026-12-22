@@ -104,6 +104,10 @@ _LYRIC_STOPWORDS = {
     "los", "mas", "me", "mi", "mis", "ni", "no", "nos", "o", "para", "pero",
     "por", "que", "se", "si", "sin", "so", "su", "sus", "te", "ti", "tu", "tus",
     "un", "una", "uno", "y", "ya", "yo",
+    # High-frequency Spanish conversational fillers that false-match random choruses
+    "aqui", "alla", "algo", "bueno", "creo", "digo", "estaba", "entonces",
+    "hacer", "hacia", "mira", "nada", "poco", "pues", "sabe", "sabes",
+    "tengo", "tiene", "todo", "vamos", "vez",
 }
 
 _VARIANT_TITLE_RE = re.compile(
@@ -665,8 +669,8 @@ def _text_similarity(query_norm: str, target_norm: str) -> float:
     q_content = [w for w in query_norm.split() if len(w) >= 3 and w not in _LYRIC_STOPWORDS]
     t_content = {w for w in target_norm.split() if len(w) >= 3 and w not in _LYRIC_STOPWORDS}
     if not q_content or not t_content:
-        # Only stopwords -> require very tight exact sequence match
-        return seq_ratio * 0.70
+        # Only stopwords -> cap strictly below verification threshold so generic speech can't false-match
+        return min(0.45, seq_ratio * 0.55)
 
     # Allow close phonetic/spelling word matches (e.g., 'vivir' vs 'vivia', ratio >= 0.78)
     matched = 0.0
@@ -679,6 +683,10 @@ def _text_similarity(query_norm: str, target_norm: str) -> float:
                 matched += best_w * 0.85
 
     content_recall = matched / float(len(q_content))
+    # Short/generic phrases with < 2 distinct content words (e.g. "que lo que hacia es")
+    # must never clear the 0.56 verification threshold on their own.
+    if len(set(q_content)) < 2:
+        return min(0.48, (0.55 * seq_ratio + 0.45 * content_recall) * 0.65)
     # Require both ordered phrase similarity AND content-word overlap
     if seq_ratio < 0.42:
         return min(seq_ratio, content_recall) * 0.75

@@ -17,8 +17,10 @@ from lyricslarper.recognizer import (
     ShazamRateLimitError,
     parse_shazam_response,
     recognize_with_fallback,
+    record_shazam_call,
     record_shazam_rate_limit,
     reset_shazam_cooldown,
+    should_skip_early_shazam_probe,
 )
 from lyricslarper.settings import AppSettings, SettingsStore
 from lyricslarper.vocal_fallback import (
@@ -449,5 +451,33 @@ def test_recognize_with_fallback_skips_shazam_during_429_cooldown() -> None:
         assert pre is ai_lyrics
         mock_shazam.assert_not_called()
         mock_ai.assert_called_once()
+    finally:
+        reset_shazam_cooldown()
+
+
+def test_generic_spanish_discord_chatter_cannot_false_match_song() -> None:
+    segs = [
+        TranscriptSegment(1.9, 3.2, "que lo que hacía es"),
+        TranscriptSegment(3.6, 4.4, "nada, dejate"),
+        TranscriptSegment(4.6, 5.5, "un poco"),
+        TranscriptSegment(6.1, 7.0, "una vez"),
+    ]
+    lrc = [
+        LyricLine(110.0, "Lo siento nena"),
+        LyricLine(113.8, "que lo que hacía es nada"),
+        LyricLine(117.0, "un poco una vez más"),
+    ]
+    score, _ = align_transcript_to_lrc(segs, lrc)
+    assert score < 0.56
+
+
+def test_shazam_budget_skips_4s_early_probe_after_two_recent_calls() -> None:
+    reset_shazam_cooldown()
+    try:
+        assert should_skip_early_shazam_probe() is False
+        record_shazam_call()
+        assert should_skip_early_shazam_probe() is False
+        record_shazam_call()
+        assert should_skip_early_shazam_probe() is True
     finally:
         reset_shazam_cooldown()

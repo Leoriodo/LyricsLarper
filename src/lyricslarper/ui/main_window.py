@@ -104,6 +104,7 @@ from ..recognizer import (
     recognize_wav,
     recognize_with_fallback,
     shazam_retry_wait_remaining,
+    should_skip_early_shazam_probe,
 )
 from ..settings import AppSettings, SettingsStore, clamp_rect_to_screens
 from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
@@ -497,7 +498,7 @@ class IdentifyWorker(QThread):
                 early_checked = False
                 # Stage 1 (Progressive Early-Exit): if target capture >= 6.0s and Shazam isn't
                 # cooling down from a 429, quick-check at 4.0s while recording continues uninterrupted.
-                if self._duration_sec >= 6.0 and not is_shazam_rate_limited():
+                if self._duration_sec >= 6.0 and not should_skip_early_shazam_probe():
                     if not recorder.wait_until_elapsed(early_sec, self._cancel_event):
                         return
                     early_snap = recorder.snapshot_wav()
