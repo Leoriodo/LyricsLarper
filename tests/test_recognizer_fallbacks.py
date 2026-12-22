@@ -404,3 +404,26 @@ def test_acoustic_cover_without_artist_lyrics_falls_back_to_clean_title() -> Non
         res = fetcher.fetch(track)
     assert res is title_lrc
     mock_title.assert_called_once_with("7 Years", None)
+
+
+def test_recognize_with_fallback_uses_side_channel_before_vocal_ai(tmp_path: Path) -> None:
+    side_tmp = tmp_path / "side_dummy.wav"
+    side_tmp.write_bytes(b"RIFF")
+    rescued = TrackInfo(title="Luv (Sic)", artist="Shing02", match_offset=32.0, provider="Shazam")
+
+    with (
+        patch("lyricslarper.recognizer.recognize_wav", side_effect=[None, rescued]) as mock_shazam,
+        patch("lyricslarper.recognizer.create_side_channel_wav", return_value=str(side_tmp)),
+        patch("lyricslarper.recognizer.identify_by_vocals") as mock_ai,
+        patch("lyricslarper.recognizer.is_whisper_available", return_value=True),
+    ):
+        cfg = RecognitionConfig(vocal_fallback_enabled=True, vocal_model_size="small")
+        track, pre = recognize_with_fallback("dummy.wav", config=cfg)
+
+    assert track is rescued
+    assert track.provider == "Shazam (L-R)"
+    assert pre is None
+    assert mock_shazam.call_count == 2
+    mock_ai.assert_not_called()
+    # Temp side WAV must always be cleaned up in finally
+    assert not side_tmp.exists()

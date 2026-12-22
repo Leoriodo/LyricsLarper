@@ -363,6 +363,56 @@ def _write_wav_int16(path: str, pcm_bytes: bytes, channels: int, sample_rate: in
         wf.writeframes(pcm_bytes)
 
 
+def create_side_channel_wav(wav_path: str) -> Optional[str]:
+    """Build a temporary mono ``(L - R)`` WAV to cancel mono voices (Discord mics) from stereo music.
+
+    Discord voice channels stream every user's microphone as pure mono (``L == R``), while
+    music bots and browser players output stereo. Subtracting ``L - R`` cancels mono speech
+    completely while retaining stereo instruments/chorus for Shazam matching.
+
+    Returns the temp WAV path (caller MUST delete via :func:`cleanup_wav_file`), or ``None``
+    if the input is mono or lacks meaningful stereo separation.
+    """
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+    except Exception as exc:
+        logger.debug("Side-channel extraction skipped (read failed): %s", exc)
+        return None
+
+    if channels != 2 or sampwidth != 2 or not raw:
+        return None
+
+    usable = len(raw) - (len(raw) % 4)
+    if usable <= 0:
+        return None
+
+    stereo = (np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0).reshape(-1, 2)
+    full_rms = float(np.sqrt(np.mean(stereo * stereo)))
+    side = (stereo[:, 0] - stereo[:, 1]) * 0.5
+    side_rms = float(np.sqrt(np.mean(side * side)))
+
+    # Skip pure/near-mono recordings where L-R is just silence or codec noise
+    if side_rms < 0.004 or (full_rms > 1e-6 and (side_rms / full_rms) < 0.05):
+        return None
+
+    norm_pcm, _, _, _ = normalize_float32_to_int16(side, channels=1, max_gain_db=36.0)
+    if not norm_pcm:
+        return None
+
+    fd, out_path = tempfile.mkstemp(prefix="lyricslarper_side_", suffix=".wav")
+    os.close(fd)
+    try:
+        _write_wav_int16(out_path, norm_pcm, channels=1, sample_rate=sample_rate)
+        return out_path
+    except Exception:
+        cleanup_wav_file(out_path)
+        return None
+
+
 class LiveAudioRecorder:
     """Continuous uninterrupted WASAPI / proc-tap recorder supporting zero-gap snapshots.
 

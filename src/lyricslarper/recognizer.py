@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from . import APP_USER_AGENT
+from .audio import cleanup_wav_file, create_side_channel_wav
 from .models import LyricsResult, TrackInfo
 from .vocal_fallback import identify_by_vocals, is_whisper_available
 
@@ -327,6 +328,38 @@ def recognize_with_fallback(
         if not cfg.can_use_vocal_fallback:
             raise
         logger.info("Shazam rate-limited; falling back to free local Vocal AI")
+
+    if cancel_event is not None and cancel_event.is_set():
+        return (None, None)
+
+    # Fast zero-bloat Discord rescue: cancel mono voices (L - R) and retry Shazam once
+    # before spinning up local Whisper Vocal AI (skipped automatically if audio is mono).
+    if shazam_rate_err is None:
+        side_wav = create_side_channel_wav(wav_path)
+        if side_wav is not None:
+            try:
+                if on_stage is not None:
+                    on_stage("Filtering mono voices (Shazam)...")
+                side_track = recognize_wav(
+                    side_wav,
+                    cancel_event=cancel_event,
+                    timeout_sec=min(6.0, timeout_sec),
+                )
+                if side_track is not None:
+                    side_track.provider = "Shazam (L-R)"
+                    logger.info(
+                        "Shazam matched after mono-voice cancellation (L-R): %s (offset=%.2fs)",
+                        side_track.display_name,
+                        side_track.match_offset,
+                    )
+                    return (side_track, None)
+            except ShazamRateLimitError as exc:
+                shazam_rate_err = exc
+                if not cfg.can_use_vocal_fallback:
+                    raise
+                logger.info("Shazam rate-limited on L-R retry; falling back to Vocal AI")
+            finally:
+                cleanup_wav_file(side_wav)
 
     if cancel_event is not None and cancel_event.is_set():
         return (None, None)

@@ -15,6 +15,8 @@ if str(SRC_DIR) not in sys.path:
 
 from lyricslarper.audio import (
     DEFAULT_SILENCE_RMS_THRESHOLD,
+    cleanup_wav_file,
+    create_side_channel_wav,
     downmix_int16_to_stereo,
     list_running_audio_processes,
     normalize_float32_to_int16,
@@ -105,6 +107,51 @@ class TestSurroundDownmix:
         assert music_body_peak > 24000
         # Soft-limiter keeps output cleanly within int16 range without wraparound
         assert int(np.max(np.abs(out_i16))) <= 32767
+
+    def test_create_side_channel_wav_cancels_mono_voice_and_skips_mono_tracks(self, tmp_path: Path) -> None:
+        import wave
+
+        sr = 48000
+        t = np.linspace(0, 0.25, sr // 4, endpoint=False, dtype=np.float32)
+        # Loud mono Discord voice (identical on L & R) + stereo music (opposite phase on L & R)
+        mono_voice = 0.65 * np.sin(2 * np.pi * 300.0 * t)
+        stereo_music = 0.12 * np.sin(2 * np.pi * 880.0 * t)
+        left = np.clip(mono_voice + stereo_music, -1.0, 1.0)
+        right = np.clip(mono_voice - stereo_music, -1.0, 1.0)
+        interleaved = (np.stack((left, right), axis=1).reshape(-1) * 32767.0).astype(np.int16)
+
+        mix_wav = tmp_path / "discord_mix.wav"
+        with wave.open(str(mix_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(interleaved.tobytes())
+
+        side_path = create_side_channel_wav(str(mix_wav))
+        assert side_path is not None
+        try:
+            with wave.open(side_path, "rb") as wf:
+                assert wf.getnchannels() == 1
+                assert wf.getframerate() == sr
+                side_samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+            # Dominant frequency in L-R output must be the 880Hz stereo music, NOT the 300Hz mono voice
+            spectrum = np.abs(np.fft.rfft(side_samples))
+            freqs = np.fft.rfftfreq(side_samples.size, d=1.0 / sr)
+            peak_freq = float(freqs[int(np.argmax(spectrum))])
+            assert abs(peak_freq - 880.0) < 15.0
+        finally:
+            cleanup_wav_file(side_path)
+        assert not Path(side_path).exists()
+
+        # Pure mono stereo WAV (L == R) must return None (skip wasted retry)
+        pure_mono = (np.stack((mono_voice, mono_voice), axis=1).reshape(-1) * 32767.0).astype(np.int16)
+        mono_wav = tmp_path / "pure_mono.wav"
+        with wave.open(str(mono_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pure_mono.tobytes())
+        assert create_side_channel_wav(str(mono_wav)) is None
 
 
 class TestLyricsNormalizationAndSearch:
