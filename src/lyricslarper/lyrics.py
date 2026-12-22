@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -90,7 +91,8 @@ def clean_artist_name(artist: str) -> str:
 class LyricsCache:
     """Lightweight JSON disk cache for fetched lyrics so repeat songs load instantly."""
 
-    _TTL_SEC = 30 * 24 * 3600  # 30 days
+    _TTL_SEC = 30 * 24 * 3600  # 30 days for found lyrics
+    _NEG_TTL_SEC = 24 * 3600   # 24 hours for confirmed no-lyrics tracks
 
     def __init__(
         self,
@@ -103,9 +105,21 @@ class LyricsCache:
         self._data: Optional[dict[str, dict[str, Any]]] = None
 
     @staticmethod
-    def make_key(title: str, artist: str) -> str:
-        t = clean_track_title(title).lower().strip()
-        a = clean_artist_name(artist).lower().strip()
+    def _norm_key_part(text: str, *, is_artist: bool = False) -> str:
+        if not text:
+            return ""
+        decomposed = unicodedata.normalize("NFKD", text)
+        ascii_ish = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+        if is_artist:
+            # Unify Spanish/Portuguese "A y B" with "A & B" so SMTC & Shazam share cache entries
+            ascii_ish = re.sub(r"\s+y\s+", " & ", ascii_ish)
+        cleaned = re.sub(r"[^a-z0-9&]+", " ", ascii_ish)
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    @classmethod
+    def make_key(cls, title: str, artist: str) -> str:
+        t = cls._norm_key_part(clean_track_title(title))
+        a = cls._norm_key_part(clean_artist_name(artist), is_artist=True)
         return f"{a}||{t}"
 
     def _ensure_loaded(self) -> dict[str, dict[str, Any]]:
@@ -135,9 +149,13 @@ class LyricsCache:
             if not entry:
                 return None
             saved_at = float(entry.get("ts") or 0.0)
-            if time.time() - saved_at > self._TTL_SEC:
+            is_miss = bool(entry.get("miss", False))
+            ttl = self._NEG_TTL_SEC if is_miss else self._TTL_SEC
+            if time.time() - saved_at > ttl:
                 store.pop(key, None)
                 return None
+            if is_miss:
+                return (LyricsResult(source="none"), None)
             entry["ts"] = time.time()
             raw_lines = entry.get("synced_lines") or []
             synced_lines = [
@@ -154,6 +172,20 @@ class LyricsCache:
             dur = entry.get("duration_sec")
             duration_sec = float(dur) if isinstance(dur, (int, float)) else None
             return (result, duration_sec)
+
+    def put_miss(self, title: str, artist: str) -> None:
+        """Record a 24h negative cache hit for a track confirmed to have no lyrics."""
+        key = self.make_key(title, artist)
+        if not key or key.endswith("||"):
+            return
+        with self._lock:
+            store = self._ensure_loaded()
+            store[key] = {"ts": time.time(), "miss": True}
+            if len(store) > self._max_entries:
+                ordered = sorted(store.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))
+                for old_k, _ in ordered[: len(store) - self._max_entries]:
+                    store.pop(old_k, None)
+            self._persist_locked(store)
 
     def put(
         self,
@@ -367,8 +399,14 @@ class LyricsFetcher:
                 pass
             self._shared_lrclib_client = None
 
-    def fetch_fast_lrclib(self, track: TrackInfo, use_cache: bool = True) -> LyricsResult:
-        """Fast lookup using only local cache + LRCLIB (skips slow syncedlyrics/lyrics.ovh)."""
+    def fetch_fast_lrclib(
+        self, track: TrackInfo, use_cache: bool = True
+    ) -> tuple[LyricsResult, bool]:
+        """Fast lookup using only local cache + LRCLIB (skips slow syncedlyrics/lyrics.ovh).
+
+        Returns ``(result, from_cache)`` so callers can distinguish a cached negative miss
+        from a fresh LRCLIB miss that still warrants a one-time fallback check.
+        """
         cache = self._cache if self._cache is not None else (get_shared_lyrics_cache() if use_cache else None)
         if use_cache and cache is not None and track.title:
             cached = cache.get(track.title, track.artist)
@@ -377,14 +415,20 @@ class LyricsFetcher:
                 if track.duration_sec is None and cached_dur is not None:
                     track.duration_sec = cached_dur
                 logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
-                return cached_res
+                return cached_res, True
 
         lrclib_result = self._fetch_from_lrclib(track)
         if lrclib_result and (lrclib_result.has_lyrics or lrclib_result.instrumental):
             if use_cache and cache is not None:
                 cache.put(track.title, track.artist, lrclib_result, duration_sec=track.duration_sec)
-            return lrclib_result
-        return LyricsResult(source="none")
+            return lrclib_result, False
+        return LyricsResult(source="none"), False
+
+    def record_no_lyrics_cache(self, track: TrackInfo, use_cache: bool = True) -> None:
+        """Persist a 24h negative cache entry once all lyrics sources confirm no match."""
+        cache = self._cache if self._cache is not None else (get_shared_lyrics_cache() if use_cache else None)
+        if use_cache and cache is not None and track.title:
+            cache.put_miss(track.title, track.artist)
 
     def fetch(self, track: TrackInfo, use_cache: bool = True) -> LyricsResult:
         """Fetch lyrics via local cache -> LRCLIB -> syncedlyrics -> Shazam embedded -> lyrics.ovh."""
@@ -431,6 +475,8 @@ class LyricsFetcher:
             if title_only and title_only.has_lyrics:
                 return _store_and_return(title_only)
 
+        if use_cache and cache is not None and track.title:
+            cache.put_miss(track.title, track.artist)
         return LyricsResult(source="none")
 
     def search_candidates(

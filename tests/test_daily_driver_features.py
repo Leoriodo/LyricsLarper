@@ -32,13 +32,14 @@ from lyricslarper.lyrics import (
     clean_track_title,
 )
 from lyricslarper.media_sync import (
+    SmtcSessionInfo,
     compute_smtc_live_position,
     detect_smtc_seek_delta,
     is_same_smtc_track,
     parse_smtc_metadata,
     smtc_matches_track,
 )
-from lyricslarper.models import LyricLine, LyricsResult, TrackInfo
+from lyricslarper.models import AudioSourceMode, LyricLine, LyricsResult, TrackInfo
 from lyricslarper.nudge_store import NudgeStore
 from lyricslarper.settings import AppSettings, SettingsStore, clamp_rect_to_screens
 from lyricslarper.shortcuts import generate_app_icon
@@ -447,10 +448,14 @@ class TestSmtcTrackSkipAutoDetection:
             _demo_mode=False,
             _quitting=False,
             _settings=AppSettings(auto_media_sync=auto_media_sync, auto_spot=auto_spot),
+            _source_mode=AudioSourceMode.SYSTEM,
             _current_track=TrackInfo(title="7 Years", artist="Lukas Graham"),
             _bound_smtc_app_id=None,
             _bound_smtc_track=None,
             _smtc_intro_offset=0.0,
+            _last_drift_check_mono=0.0,
+            _drift_streak=0,
+            _drift_streak_sign=0,
             _pending_skip_track=None,
             _pending_skip_app_id=None,
             _pending_skip_waiting_play=False,
@@ -464,8 +469,9 @@ class TestSmtcTrackSkipAutoDetection:
             _capture_started_at=1000.0,
             _user_nudge_sec=0.0,
             _auto_spot_cooldown_until=0.0,
+            _media_observer=None,
             _set_status=lambda msg: statuses.append(msg),
-            trigger_identify=lambda: triggered.append(True),
+            trigger_identify=lambda *a, **kw: triggered.append(True),
             _statuses=statuses,
             _triggered=triggered,
             _paused_states=paused_states,
@@ -482,6 +488,8 @@ class TestSmtcTrackSkipAutoDetection:
         stub._on_smtc_playback_changed = MainWindow._on_smtc_playback_changed.__get__(stub)
         stub._execute_smtc_skip_identify = MainWindow._execute_smtc_skip_identify.__get__(stub)
         stub._on_smtc_seeked = MainWindow._on_smtc_seeked.__get__(stub)
+        stub._check_smtc_soft_drift = MainWindow._check_smtc_soft_drift.__get__(stub)
+        stub._find_single_playing_smtc_music_session = MainWindow._find_single_playing_smtc_music_session.__get__(stub)
         stub._current_playback_time = MainWindow._current_playback_time.__get__(stub)
         stub._on_sync_tick = lambda: None
         return stub
@@ -614,3 +622,80 @@ class TestSmtcTrackSkipAutoDetection:
         win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", True)
         assert win._smtc_skip_timer.isActive() is False
         assert win._pending_skip_track is None
+
+    def test_lyrics_cache_unifies_spanish_y_and_persists_negative_miss(self, tmp_path: Path) -> None:
+        cache = LyricsCache(path=tmp_path / "lyrics_cache.json")
+        res = LyricsResult(synced_lines=[LyricLine(2.0, "No soy eterno")], source="lrclib")
+        cache.put("No soy Eterno", "Bizarrap & Milo j", res, duration_sec=180.0)
+
+        # Spanish "y" collab from SMTC hits the exact same cache key as Shazam's "&"
+        hit = cache.get("No soy Eterno", "Bizarrap y Milo j")
+        assert hit is not None
+        assert hit[0].is_synced is True
+
+        # 24h negative cache persists across reloads and avoids repeat 3.6s misses
+        cache.put_miss("No Lo Vas A Entender", "Los Mesoneros")
+        cache2 = LyricsCache(path=tmp_path / "lyrics_cache.json")
+        neg = cache2.get("No Lo Vas A Entender", "Los Mesoneros")
+        assert neg is not None
+        assert neg[0].has_lyrics is False
+        assert neg[0].source == "none"
+
+    def test_single_playing_smtc_music_session_ignores_paused_and_untagged_videos(self) -> None:
+        from types import SimpleNamespace
+
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=True)
+        # Paused music session + playing untagged YouTube video (no album) -> returns None (safe for Discord)
+        snaps = [
+            SmtcSessionInfo("Helium", "Milagrosa", "Milo j", album="Milagrosa", is_playing=False, live_pos_sec=10.0, end_sec=140.0),
+            SmtcSessionInfo("Chrome", "Minecraft Let's Play", "Gamer", album="", is_playing=True, live_pos_sec=50.0, end_sec=600.0),
+        ]
+        win._media_observer = SimpleNamespace(get_sessions_snapshot=lambda: snaps)
+        assert win._find_single_playing_smtc_music_session() is None
+
+        # Playing structured music session -> selected for instant 0-Shazam resolve!
+        playing_song = SmtcSessionInfo("Helium", "Milagrosa", "Milo j", album="Milagrosa", is_playing=True, live_pos_sec=10.0, end_sec=140.0)
+        win._media_observer = SimpleNamespace(get_sessions_snapshot=lambda: [playing_song])
+        assert win._find_single_playing_smtc_music_session() is playing_song
+
+    def test_first_play_auto_spot_triggers_when_idle_and_both_toggles_on(self) -> None:
+        from types import SimpleNamespace
+
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=True)
+        win._current_track = None
+        info = SmtcSessionInfo("Helium", "Flaca", "Cultura Profética", album="En bucle", is_playing=True, live_pos_sec=1.2, end_sec=210.0)
+        win._media_observer = SimpleNamespace(get_session_by_id=lambda aid: info if aid == "Helium" else None)
+
+        win._on_smtc_playback_changed(True, "Flaca", "Cultura Profética", "Helium")
+        assert win._smtc_skip_timer.isActive() is True
+        assert win._pending_skip_app_id == "Helium"
+        assert win._pending_skip_track == ("Flaca", "Cultura Profética")
+
+    def test_soft_drift_correction_fixes_buffering_drift_while_preserving_user_nudge(self) -> None:
+        from types import SimpleNamespace
+
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._current_track = TrackInfo(title="Milagrosa", artist="Milo j", match_offset=0.0, duration_sec=140.0)
+        win._bound_smtc_app_id = "Helium"
+        win._bound_smtc_track = ("Milagrosa", "Milo j")
+        win._smtc_intro_offset = 0.0
+        win._capture_started_at = 1000.0
+        win._user_nudge_sec = 0.5  # user nudged +0.5s manually
+
+        # At t=1050.0, our clock thinks un-nudged base is 50.0s, but player buffered 1.1s (at 48.9s)
+        info = SmtcSessionInfo("Helium", "Milagrosa", "Milo j", album="Milagrosa", is_playing=True, live_pos_sec=48.9, end_sec=140.0, pos_mono_ts=1050.0)
+        win._media_observer = SimpleNamespace(get_session_by_id=lambda aid: info)
+
+        # Tick 1: streak=1 (no jump yet, ignores single-tick jitter)
+        win._check_smtc_soft_drift(1050.0)
+        assert win._drift_streak == 1
+        assert win._capture_started_at == 1000.0
+
+        # Tick 2 (1s later, player at 49.9s vs our 51.0s -> still -1.1s drift): corrects silently!
+        info.live_pos_sec = 49.9
+        info.pos_mono_ts = 1051.0
+        win._check_smtc_soft_drift(1051.0)
+        assert win._drift_streak == 0
+        # Un-nudged base is now locked to 49.9s, while manual +0.5s nudge stays untouched!
+        assert abs((win._current_track.match_offset + (1051.0 - win._capture_started_at)) - 49.9) < 0.01
+        assert win._user_nudge_sec == 0.5
