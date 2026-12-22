@@ -300,7 +300,9 @@ class SettingsPanel(QWidget):
         layout.addWidget(self._auto_spot_cb)
 
         smtc_ok = is_smtc_available()
-        self._smtc_cb = QCheckBox("Auto-sync pause, resume & seek with Windows Media (SMTC)", body)
+        self._smtc_cb = QCheckBox(
+            "Auto-sync pause, seek & track skips with Windows Media (SMTC)", body
+        )
         self._smtc_cb.setObjectName("ThemeCheckBox")
         self._smtc_cb.setEnabled(smtc_ok)
         if not smtc_ok:

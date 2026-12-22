@@ -31,6 +31,9 @@ def is_smtc_available() -> bool:
         return False
 
 
+_LEADING_BADGE_RE = re.compile(r"^\s*[\(\[]\d+[\)\]]\s*")
+
+
 def _norm_media_text(text: str) -> str:
     """Normalize a media title/artist for fuzzy cross-player comparison."""
     if not text:
@@ -39,6 +42,29 @@ def _norm_media_text(text: str) -> str:
     ascii_ish = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     cleaned = re.sub(r"[^a-z0-9\s]+", " ", ascii_ish.lower())
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_same_smtc_track(
+    title_a: str,
+    artist_a: str,
+    title_b: str,
+    artist_b: str,
+) -> bool:
+    """Return True when two SMTC ``(title, artist)`` pairs represent the same track.
+
+    Ignores leading browser notification counters like ``(1) `` / ``[2] `` and
+    handles players that populate artist metadata slightly after the title.
+    """
+    ta = _norm_media_text(_LEADING_BADGE_RE.sub("", title_a or ""))
+    tb = _norm_media_text(_LEADING_BADGE_RE.sub("", title_b or ""))
+    if not ta or not tb or ta != tb:
+        return False
+
+    aa = _norm_media_text(artist_a or "")
+    ab = _norm_media_text(artist_b or "")
+    if not aa or not ab:
+        return True
+    return aa == ab
 
 
 def smtc_matches_track(smtc_title: str, smtc_artist: str, track: Optional[TrackInfo]) -> bool:
@@ -50,7 +76,7 @@ def smtc_matches_track(smtc_title: str, smtc_artist: str, track: Optional[TrackI
     if track is None:
         return False
 
-    norm_smtc_title = _norm_media_text(smtc_title)
+    norm_smtc_title = _norm_media_text(_LEADING_BADGE_RE.sub("", smtc_title or ""))
     norm_smtc_artist = _norm_media_text(smtc_artist)
     smtc_combined = f"{norm_smtc_title} {norm_smtc_artist}".strip()
     if not smtc_combined:
@@ -171,12 +197,12 @@ class WindowsMediaObserver(QObject):
 
     Emits:
       - ``playback_playing_changed(bool, str, str)`` -> ``(is_playing, smtc_title, smtc_artist)``
-      - ``media_track_changed(str, str, str, str)`` -> ``(new_title, new_artist, prev_title, prev_artist)``
+      - ``media_track_changed(str, str, str, str, bool)`` -> ``(new_title, new_artist, prev_title, prev_artist, is_playing)``
       - ``media_seeked(float, float, str, str)`` -> ``(delta_sec, new_pos_sec, smtc_title, smtc_artist)``
     """
 
     playback_playing_changed = Signal(bool, str, str)
-    media_track_changed = Signal(str, str, str, str)
+    media_track_changed = Signal(str, str, str, str, bool)
     media_seeked = Signal(float, float, str, str)
 
     def __init__(
@@ -286,11 +312,21 @@ class WindowsMediaObserver(QObject):
                             key = (title, artist)
                             if title:
                                 prev_key = session_track.get(app_id)
-                                if prev_key is not None and key != prev_key:
+                                if prev_key is not None and not is_same_smtc_track(
+                                    title, artist, prev_key[0], prev_key[1]
+                                ):
                                     track_changed = True
                                     session_timeline.pop(app_id, None)
-                                    self.media_track_changed.emit(title, artist, prev_key[0], prev_key[1])
-                                session_track[app_id] = key
+                                    self.media_track_changed.emit(
+                                        title,
+                                        artist,
+                                        prev_key[0],
+                                        prev_key[1],
+                                        is_playing is not False,
+                                    )
+                                    session_track[app_id] = key
+                                elif prev_key is None or artist or not prev_key[1]:
+                                    session_track[app_id] = key
 
                             # Poll timeline position to detect forward/rewind seeks
                             if not track_changed and is_playing is not None and title:

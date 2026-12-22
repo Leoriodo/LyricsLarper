@@ -85,7 +85,7 @@ from ..demo import build_demo_track
 from ..history import HistoryEntry, HistoryStore
 from ..hotkey import GlobalHotkeyBridge
 from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
-from ..media_sync import WindowsMediaObserver, smtc_matches_track
+from ..media_sync import WindowsMediaObserver, is_same_smtc_track, smtc_matches_track
 from ..models import (
     AudioSourceMode,
     LyricsResult,
@@ -748,6 +748,12 @@ class MainWindow(QWidget):
         self._is_paused: bool = False
         self._paused_at_time: float = 0.0
         self._auto_spot_cooldown_until: float = 0.0
+        self._pending_skip_track: Optional[tuple[str, str]] = None
+        self._pending_skip_waiting_play: bool = False
+        self._smtc_skip_retry_count: int = 0
+        self._smtc_skip_timer = QTimer(self)
+        self._smtc_skip_timer.setSingleShot(True)
+        self._smtc_skip_timer.timeout.connect(self._execute_smtc_skip_identify)
         self._target_process: str = self._settings.target_process
         self._source_mode = (
             AudioSourceMode.PROCESS
@@ -2038,6 +2044,10 @@ class MainWindow(QWidget):
         self._tray_autospot_act.blockSignals(False)
         if hasattr(self, "_media_observer") and self._media_observer is not None:
             self._media_observer.set_enabled(self._settings.auto_media_sync)
+        if not self._settings.auto_media_sync and not self._settings.auto_spot:
+            self._smtc_skip_timer.stop()
+            self._pending_skip_track = None
+            self._pending_skip_waiting_play = False
 
     def rebind_hotkeys(self, identify_hotkey: str, clickthrough_hotkey: str) -> None:
         self._hotkey_str = identify_hotkey
@@ -2116,6 +2126,7 @@ class MainWindow(QWidget):
         self._save_window_geometry()
         self._sync_timer.stop()
         self._color_anim_timer.stop()
+        self._smtc_skip_timer.stop()
         if hasattr(self, "_media_observer") and self._media_observer is not None:
             self._media_observer.stop()
         if self._hotkey_bridge is not None:
@@ -2172,6 +2183,9 @@ class MainWindow(QWidget):
             and self._current_track.artist.strip().lower() == candidate.artist.strip().lower()
         )
         if not same_track:
+            self._smtc_skip_timer.stop()
+            self._pending_skip_track = None
+            self._pending_skip_waiting_play = False
             track = TrackInfo(
                 title=candidate.title,
                 artist=candidate.artist,
@@ -2284,6 +2298,9 @@ class MainWindow(QWidget):
         self._history_panel.set_entries(entries)
 
     def _on_history_entry_open_lyrics(self, entry: HistoryEntry) -> None:
+        self._smtc_skip_timer.stop()
+        self._pending_skip_track = None
+        self._pending_skip_waiting_play = False
         track = entry.to_track_info()
         self._current_track = track
         self._capture_started_at = time.monotonic()
@@ -2405,6 +2422,9 @@ class MainWindow(QWidget):
 
     def cancel_identify(self) -> None:
         """Abort an in-progress audio capture cleanly."""
+        self._smtc_skip_timer.stop()
+        self._pending_skip_track = None
+        self._pending_skip_waiting_play = False
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._set_status("Capture cancelled")
@@ -2416,6 +2436,9 @@ class MainWindow(QWidget):
         status_note: str,
         source_used: str = "system",
     ) -> None:
+        self._smtc_skip_timer.stop()
+        self._pending_skip_track = None
+        self._pending_skip_waiting_play = False
         self._current_track = track
         self._capture_started_at = capture_started_at
         self._user_nudge_sec = self._nudge_store.get(track)
@@ -2621,7 +2644,24 @@ class MainWindow(QWidget):
         smtc_title: str = "",
         smtc_artist: str = "",
     ) -> None:
-        if self._demo_mode or self._current_track is None or not self._settings.auto_media_sync:
+        if self._demo_mode or not self._settings.auto_media_sync:
+            return
+
+        # Handle play/pause on a track we just skipped to
+        if self._pending_skip_track is not None and is_same_smtc_track(
+            smtc_title, smtc_artist, self._pending_skip_track[0], self._pending_skip_track[1]
+        ):
+            if not is_playing:
+                self._smtc_skip_timer.stop()
+                self._pending_skip_waiting_play = True
+                self._set_status("Track skipped (paused)")
+            elif self._pending_skip_waiting_play:
+                self._pending_skip_waiting_play = False
+                self._set_status("Track skipped → spotting new song...")
+                self._smtc_skip_timer.start(1200)
+            return
+
+        if self._current_track is None:
             return
         # Ignore unrelated media sessions (e.g. pausing a separate video while listening to Discord)
         if not smtc_matches_track(smtc_title, smtc_artist, self._current_track):
@@ -2642,25 +2682,97 @@ class MainWindow(QWidget):
 
     def _on_smtc_track_changed(
         self,
-        _new_title: str,
-        _new_artist: str,
+        new_title: str,
+        new_artist: str,
         prev_title: str = "",
         prev_artist: str = "",
+        is_playing: bool = True,
     ) -> None:
-        if self._demo_mode or not self._settings.auto_spot:
+        if self._demo_mode:
             return
-        # If a song is currently active, only auto-spot when THAT song's media player advances
-        # (so switching an unrelated browser video doesn't hijack Discord lyrics).
-        if self._current_track is not None and not smtc_matches_track(
+        if not self._settings.auto_media_sync and not self._settings.auto_spot:
+            return
+
+        # Verify this track change belongs to the active song's media player (or a chained rapid skip)
+        # so switching an unrelated background video never hijacks active lyrics.
+        matched_pending = self._pending_skip_track is not None and is_same_smtc_track(
+            prev_title, prev_artist, self._pending_skip_track[0], self._pending_skip_track[1]
+        )
+        matched_current = self._current_track is not None and smtc_matches_track(
             prev_title, prev_artist, self._current_track
+        )
+
+        # Ignore redundant notifications for the currently loaded song unless returning from a skip
+        if (
+            not matched_pending
+            and self._current_track is not None
+            and smtc_matches_track(new_title, new_artist, self._current_track)
         ):
             return
-        now = time.monotonic()
-        if now < self._auto_spot_cooldown_until:
+
+        if self._current_track is not None or self._pending_skip_track is not None:
+            if not matched_pending and not matched_current:
+                logger.debug(
+                    "Ignored SMTC track skip from unrelated media: %s - %s -> %s - %s",
+                    prev_artist,
+                    prev_title,
+                    new_artist,
+                    new_title,
+                )
+                return
+        elif not self._settings.auto_spot:
             return
-        self._auto_spot_cooldown_until = now + 10.0
-        # Brief delay so the newly started track begins outputting audio
-        QTimer.singleShot(1800, self.trigger_identify)
+
+        self._pending_skip_track = (new_title, new_artist)
+        self._smtc_skip_retry_count = 0
+
+        # Abort any in-flight capture of a skipped-past track so Shazam quota isn't wasted
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+
+        # Pause stale lyrics from the previous song while waiting to identify the new one
+        if self._current_track is not None and not self._is_paused:
+            self.set_sync_paused(True)
+
+        if not is_playing:
+            self._smtc_skip_timer.stop()
+            self._pending_skip_waiting_play = True
+            self._set_status("Track skipped (paused)")
+            logger.info(
+                "SMTC track skipped while paused: %s - %s -> %s - %s (waiting for play)",
+                prev_artist,
+                prev_title,
+                new_artist,
+                new_title,
+            )
+            return
+
+        self._pending_skip_waiting_play = False
+        self._set_status("Track skipped → spotting new song...")
+        logger.info(
+            "SMTC track skipped: %s - %s -> %s - %s (auto-spotting in 1.6s)",
+            prev_artist,
+            prev_title,
+            new_artist,
+            new_title,
+        )
+        # Debounce rapid consecutive skips (A -> B -> C) & let the new track's audio start flowing
+        self._smtc_skip_timer.start(1600)
+
+    def _execute_smtc_skip_identify(self) -> None:
+        if self._demo_mode or self._quitting:
+            return
+        if not self._settings.auto_media_sync and not self._settings.auto_spot:
+            self._pending_skip_track = None
+            return
+        if self._worker is not None and self._worker.isRunning():
+            if self._smtc_skip_retry_count < 12:
+                self._smtc_skip_retry_count += 1
+                self._smtc_skip_timer.start(250)
+            return
+        self._smtc_skip_retry_count = 0
+        self._auto_spot_cooldown_until = time.monotonic() + 8.0
+        self.trigger_identify()
 
     def _on_smtc_seeked(
         self,
@@ -2735,7 +2847,12 @@ class MainWindow(QWidget):
             if end_limit is not None and current_time > end_limit:
                 self.set_sync_paused(True)
                 self._set_status("Track ended")
-                if self._settings.auto_spot and time.monotonic() >= self._auto_spot_cooldown_until:
+                if (
+                    self._settings.auto_spot
+                    and not self._smtc_skip_timer.isActive()
+                    and self._worker is None
+                    and time.monotonic() >= self._auto_spot_cooldown_until
+                ):
                     self._auto_spot_cooldown_until = time.monotonic() + 12.0
                     QTimer.singleShot(1200, self.trigger_identify)
                 return

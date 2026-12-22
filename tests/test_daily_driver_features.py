@@ -34,6 +34,7 @@ from lyricslarper.lyrics import (
 from lyricslarper.media_sync import (
     compute_smtc_live_position,
     detect_smtc_seek_delta,
+    is_same_smtc_track,
     smtc_matches_track,
 )
 from lyricslarper.models import LyricLine, LyricsResult, TrackInfo
@@ -391,3 +392,150 @@ class TestCollabCleaningCacheAndNudgeStore:
         store2.set(t1_clean, 0.0)
         store3 = NudgeStore(path=tmp_path / "nudges.json")
         assert store3.get(t1) == 0.0
+
+
+class TestSmtcTrackSkipAutoDetection:
+    def test_is_same_smtc_track_ignores_browser_badges_and_late_artist(self) -> None:
+        # YouTube/browser notification badge increments must NOT look like a track skip
+        assert is_same_smtc_track("(1) Lukas Graham - 7 Years", "YouTube", "(2) Lukas Graham - 7 Years", "YouTube") is True
+        assert is_same_smtc_track("[3] Blinding Lights", "The Weeknd", "Blinding Lights", "The Weeknd") is True
+        # Late artist population after title loads first
+        assert is_same_smtc_track("7 Years", "", "7 Years", "Lukas Graham") is True
+        # Genuine skip to another song
+        assert is_same_smtc_track("7 Years", "Lukas Graham", "Mama Said", "Lukas Graham") is False
+        # Same generic title but different artist
+        assert is_same_smtc_track("Intro", "Artist A", "Intro", "Artist B") is False
+
+    def _make_window_stub(self, *, auto_media_sync: bool = True, auto_spot: bool = False):
+        from types import SimpleNamespace
+        from lyricslarper.ui.main_window import MainWindow
+
+        class FakeTimer:
+            def __init__(self) -> None:
+                self.active = False
+                self.last_ms = None
+                self.start_count = 0
+
+            def start(self, ms: int = 0) -> None:
+                self.active = True
+                self.last_ms = ms
+                self.start_count += 1
+
+            def stop(self) -> None:
+                self.active = False
+
+            def isActive(self) -> bool:
+                return self.active
+
+        class FakeWorker:
+            def __init__(self, running: bool = True) -> None:
+                self._running = running
+                self.cancelled = False
+
+            def isRunning(self) -> bool:
+                return self._running
+
+            def request_cancel(self) -> None:
+                self.cancelled = True
+
+        statuses: list[str] = []
+        triggered: list[bool] = []
+        paused_states: list[bool] = []
+
+        stub = SimpleNamespace(
+            _demo_mode=False,
+            _quitting=False,
+            _settings=AppSettings(auto_media_sync=auto_media_sync, auto_spot=auto_spot),
+            _current_track=TrackInfo(title="7 Years", artist="Lukas Graham"),
+            _pending_skip_track=None,
+            _pending_skip_waiting_play=False,
+            _smtc_skip_retry_count=0,
+            _smtc_skip_timer=FakeTimer(),
+            _worker=None,
+            _is_paused=False,
+            _auto_spot_cooldown_until=0.0,
+            _set_status=lambda msg: statuses.append(msg),
+            trigger_identify=lambda: triggered.append(True),
+            _statuses=statuses,
+            _triggered=triggered,
+            _paused_states=paused_states,
+            FakeWorker=FakeWorker,
+        )
+
+        def _set_sync_paused(paused: bool) -> None:
+            stub._is_paused = paused
+            paused_states.append(paused)
+
+        stub.set_sync_paused = _set_sync_paused
+        stub._on_smtc_track_changed = MainWindow._on_smtc_track_changed.__get__(stub)
+        stub._on_smtc_playback_changed = MainWindow._on_smtc_playback_changed.__get__(stub)
+        stub._execute_smtc_skip_identify = MainWindow._execute_smtc_skip_identify.__get__(stub)
+        return stub
+
+    def test_smtc_skip_triggers_when_smtc_enabled_even_with_auto_spot_off(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", True)
+
+        assert win._smtc_skip_timer.isActive() is True
+        assert win._smtc_skip_timer.last_ms == 1600
+        assert win._pending_skip_track == ("Mama Said", "Lukas Graham")
+        assert win._is_paused is True
+
+        # Firing debounce triggers identification cleanly
+        win._execute_smtc_skip_identify()
+        assert len(win._triggered) == 1
+
+    def test_smtc_skip_ignores_unrelated_background_video(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._on_smtc_track_changed(
+            "Minecraft Episode 2", "GamerChannel", "Minecraft Episode 1", "GamerChannel", True
+        )
+
+        assert win._smtc_skip_timer.isActive() is False
+        assert win._pending_skip_track is None
+        assert win._is_paused is False
+
+    def test_rapid_consecutive_skips_chain_and_cancel_stale_worker(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        # Skip A -> B
+        win._on_smtc_track_changed("Song B", "Artist B", "7 Years", "Lukas Graham", True)
+        assert win._pending_skip_track == ("Song B", "Artist B")
+        assert win._smtc_skip_timer.start_count == 1
+
+        # Simulate worker already running for Song B when user skips B -> C
+        stale_worker = win.FakeWorker(running=True)
+        win._worker = stale_worker
+        win._on_smtc_track_changed("Song C", "Artist C", "Song B", "Artist B", True)
+
+        assert stale_worker.cancelled is True
+        assert win._pending_skip_track == ("Song C", "Artist C")
+        assert win._smtc_skip_timer.start_count == 2
+
+        # If debounce fires while cancelled worker is still finishing, it retries instead of dropping
+        win._execute_smtc_skip_identify()
+        assert len(win._triggered) == 0
+        assert win._smtc_skip_timer.last_ms == 250
+
+        # Once worker finishes, next tick triggers identification
+        win._worker = None
+        win._execute_smtc_skip_identify()
+        assert len(win._triggered) == 1
+
+    def test_skip_while_paused_waits_until_play_resumes(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", False)
+
+        assert win._smtc_skip_timer.isActive() is False
+        assert win._pending_skip_waiting_play is True
+        assert win._pending_skip_track == ("Mama Said", "Lukas Graham")
+
+        # When user presses Play on Mama Said, detection arms automatically
+        win._on_smtc_playback_changed(True, "Mama Said", "Lukas Graham")
+        assert win._pending_skip_waiting_play is False
+        assert win._smtc_skip_timer.isActive() is True
+
+    def test_smtc_skip_disabled_when_both_smtc_and_auto_spot_off(self) -> None:
+        win = self._make_window_stub(auto_media_sync=False, auto_spot=False)
+        win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", True)
+        assert win._smtc_skip_timer.isActive() is False
+        assert win._pending_skip_track is None
