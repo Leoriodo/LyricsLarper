@@ -85,7 +85,12 @@ from ..demo import build_demo_track
 from ..history import HistoryEntry, HistoryStore
 from ..hotkey import GlobalHotkeyBridge
 from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
-from ..media_sync import WindowsMediaObserver, is_same_smtc_track, smtc_matches_track
+from ..media_sync import (
+    WindowsMediaObserver,
+    is_same_smtc_track,
+    smtc_artist_matches_track,
+    smtc_matches_track,
+)
 from ..models import (
     AudioSourceMode,
     LyricsResult,
@@ -748,7 +753,10 @@ class MainWindow(QWidget):
         self._is_paused: bool = False
         self._paused_at_time: float = 0.0
         self._auto_spot_cooldown_until: float = 0.0
+        self._bound_smtc_app_id: Optional[str] = None
+        self._bound_smtc_track: Optional[tuple[str, str]] = None
         self._pending_skip_track: Optional[tuple[str, str]] = None
+        self._pending_skip_app_id: Optional[str] = None
         self._pending_skip_waiting_play: bool = False
         self._smtc_skip_retry_count: int = 0
         self._smtc_skip_timer = QTimer(self)
@@ -2047,6 +2055,7 @@ class MainWindow(QWidget):
         if not self._settings.auto_media_sync and not self._settings.auto_spot:
             self._smtc_skip_timer.stop()
             self._pending_skip_track = None
+            self._pending_skip_app_id = None
             self._pending_skip_waiting_play = False
 
     def rebind_hotkeys(self, identify_hotkey: str, clickthrough_hotkey: str) -> None:
@@ -2184,7 +2193,10 @@ class MainWindow(QWidget):
         )
         if not same_track:
             self._smtc_skip_timer.stop()
+            self._bound_smtc_app_id = None
+            self._bound_smtc_track = None
             self._pending_skip_track = None
+            self._pending_skip_app_id = None
             self._pending_skip_waiting_play = False
             track = TrackInfo(
                 title=candidate.title,
@@ -2299,7 +2311,10 @@ class MainWindow(QWidget):
 
     def _on_history_entry_open_lyrics(self, entry: HistoryEntry) -> None:
         self._smtc_skip_timer.stop()
+        self._bound_smtc_app_id = None
+        self._bound_smtc_track = None
         self._pending_skip_track = None
+        self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
         track = entry.to_track_info()
         self._current_track = track
@@ -2424,10 +2439,46 @@ class MainWindow(QWidget):
         """Abort an in-progress audio capture cleanly."""
         self._smtc_skip_timer.stop()
         self._pending_skip_track = None
+        self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._set_status("Capture cancelled")
+
+    def _bind_smtc_session_for_track(self, track: TrackInfo, source_used: str) -> None:
+        """Bind the currently playing SMTC session to ``track`` for reliable pause/seek/skip tracking."""
+        self._bound_smtc_app_id = None
+        self._bound_smtc_track = None
+        observer = getattr(self, "_media_observer", None)
+        if observer is None or not self._settings.auto_media_sync:
+            return
+        sessions = observer.get_sessions_snapshot()
+        if not sessions:
+            return
+
+        # 1. Exact/fuzzy title match (prefer currently playing session)
+        for playing_pref in (True, None, False):
+            for app_id, title, artist, is_playing in sessions:
+                if is_playing is playing_pref and smtc_matches_track(title, artist, track):
+                    self._bound_smtc_app_id = app_id
+                    self._bound_smtc_track = (title, artist)
+                    logger.info("SMTC bound to session [%s]: '%s' (%s)", app_id, title, artist)
+                    return
+
+        # 2. Fallback for System Audio: if a currently playing SMTC session matches the artist
+        #    (e.g. YouTube album upload or differently titled version), bind to it.
+        if source_used == "system":
+            for app_id, title, artist, is_playing in sessions:
+                if is_playing is True and smtc_artist_matches_track(title, artist, track):
+                    self._bound_smtc_app_id = app_id
+                    self._bound_smtc_track = (title, artist)
+                    logger.info(
+                        "SMTC artist-bound to playing session [%s]: '%s' (%s)",
+                        app_id,
+                        title,
+                        artist,
+                    )
+                    return
 
     def _on_track_identified(
         self,
@@ -2438,8 +2489,10 @@ class MainWindow(QWidget):
     ) -> None:
         self._smtc_skip_timer.stop()
         self._pending_skip_track = None
+        self._pending_skip_app_id = None
         self._pending_skip_waiting_play = False
         self._current_track = track
+        self._bind_smtc_session_for_track(track, source_used)
         self._capture_started_at = capture_started_at
         self._user_nudge_sec = self._nudge_store.get(track)
         self._is_paused = False
@@ -2638,11 +2691,34 @@ class MainWindow(QWidget):
         if hasattr(self, "_play_pause_btn"):
             self._play_pause_btn.set_icon_name("play" if self._is_paused else "pause")
 
+    def _smtc_matches_active_track(
+        self,
+        smtc_title: str,
+        smtc_artist: str,
+        app_id: str = "",
+    ) -> bool:
+        if self._current_track is not None and smtc_matches_track(
+            smtc_title, smtc_artist, self._current_track
+        ):
+            return True
+        if self._bound_smtc_track is not None:
+            if (not app_id or not self._bound_smtc_app_id or app_id == self._bound_smtc_app_id) and (
+                is_same_smtc_track(
+                    smtc_title,
+                    smtc_artist,
+                    self._bound_smtc_track[0],
+                    self._bound_smtc_track[1],
+                )
+            ):
+                return True
+        return False
+
     def _on_smtc_playback_changed(
         self,
         is_playing: bool,
         smtc_title: str = "",
         smtc_artist: str = "",
+        app_id: str = "",
     ) -> None:
         if self._demo_mode or not self._settings.auto_media_sync:
             return
@@ -2664,12 +2740,13 @@ class MainWindow(QWidget):
         if self._current_track is None:
             return
         # Ignore unrelated media sessions (e.g. pausing a separate video while listening to Discord)
-        if not smtc_matches_track(smtc_title, smtc_artist, self._current_track):
-            logger.debug(
-                "Ignored SMTC %s from unrelated media: %s - %s (active: %s)",
+        if not self._smtc_matches_active_track(smtc_title, smtc_artist, app_id):
+            logger.info(
+                "Ignored SMTC %s from unrelated media [%s]: '%s' (%s) (active: %s)",
                 "play" if is_playing else "pause",
-                smtc_artist,
+                app_id,
                 smtc_title,
+                smtc_artist,
                 self._current_track.display_name,
             )
             return
@@ -2687,6 +2764,7 @@ class MainWindow(QWidget):
         prev_title: str = "",
         prev_artist: str = "",
         is_playing: bool = True,
+        app_id: str = "",
     ) -> None:
         if self._demo_mode:
             return
@@ -2695,35 +2773,41 @@ class MainWindow(QWidget):
 
         # Verify this track change belongs to the active song's media player (or a chained rapid skip)
         # so switching an unrelated background video never hijacks active lyrics.
-        matched_pending = self._pending_skip_track is not None and is_same_smtc_track(
-            prev_title, prev_artist, self._pending_skip_track[0], self._pending_skip_track[1]
+        matched_pending = self._pending_skip_track is not None and (
+            is_same_smtc_track(
+                prev_title, prev_artist, self._pending_skip_track[0], self._pending_skip_track[1]
+            )
+            or (bool(app_id) and app_id == self._pending_skip_app_id)
         )
-        matched_current = self._current_track is not None and smtc_matches_track(
-            prev_title, prev_artist, self._current_track
+        matched_current = self._current_track is not None and (
+            self._smtc_matches_active_track(prev_title, prev_artist, app_id)
+            or (bool(app_id) and app_id == self._bound_smtc_app_id)
         )
 
         # Ignore redundant notifications for the currently loaded song unless returning from a skip
         if (
             not matched_pending
             and self._current_track is not None
-            and smtc_matches_track(new_title, new_artist, self._current_track)
+            and self._smtc_matches_active_track(new_title, new_artist, app_id)
         ):
             return
 
         if self._current_track is not None or self._pending_skip_track is not None:
             if not matched_pending and not matched_current:
-                logger.debug(
-                    "Ignored SMTC track skip from unrelated media: %s - %s -> %s - %s",
-                    prev_artist,
+                logger.info(
+                    "Ignored SMTC track skip from unrelated media [%s]: '%s' (%s) -> '%s' (%s)",
+                    app_id,
                     prev_title,
-                    new_artist,
+                    prev_artist,
                     new_title,
+                    new_artist,
                 )
                 return
         elif not self._settings.auto_spot:
             return
 
         self._pending_skip_track = (new_title, new_artist)
+        self._pending_skip_app_id = app_id or self._bound_smtc_app_id
         self._smtc_skip_retry_count = 0
 
         # Abort any in-flight capture of a skipped-past track so Shazam quota isn't wasted
@@ -2739,22 +2823,24 @@ class MainWindow(QWidget):
             self._pending_skip_waiting_play = True
             self._set_status("Track skipped (paused)")
             logger.info(
-                "SMTC track skipped while paused: %s - %s -> %s - %s (waiting for play)",
-                prev_artist,
+                "SMTC track skipped while paused [%s]: '%s' (%s) -> '%s' (%s) (waiting for play)",
+                app_id,
                 prev_title,
-                new_artist,
+                prev_artist,
                 new_title,
+                new_artist,
             )
             return
 
         self._pending_skip_waiting_play = False
         self._set_status("Track skipped → spotting new song...")
         logger.info(
-            "SMTC track skipped: %s - %s -> %s - %s (auto-spotting in 1.6s)",
-            prev_artist,
+            "SMTC track skipped [%s]: '%s' (%s) -> '%s' (%s) (auto-spotting in 1.6s)",
+            app_id,
             prev_title,
-            new_artist,
+            prev_artist,
             new_title,
+            new_artist,
         )
         # Debounce rapid consecutive skips (A -> B -> C) & let the new track's audio start flowing
         self._smtc_skip_timer.start(1600)
@@ -2764,6 +2850,7 @@ class MainWindow(QWidget):
             return
         if not self._settings.auto_media_sync and not self._settings.auto_spot:
             self._pending_skip_track = None
+            self._pending_skip_app_id = None
             return
         if self._worker is not None and self._worker.isRunning():
             if self._smtc_skip_retry_count < 12:
@@ -2780,15 +2867,17 @@ class MainWindow(QWidget):
         _new_pos_sec: float,
         smtc_title: str = "",
         smtc_artist: str = "",
+        app_id: str = "",
     ) -> None:
         if self._demo_mode or self._current_track is None or not self._settings.auto_media_sync:
             return
-        if not smtc_matches_track(smtc_title, smtc_artist, self._current_track):
-            logger.debug(
-                "Ignored SMTC seek (%.1fs) from unrelated media: %s - %s (active: %s)",
+        if not self._smtc_matches_active_track(smtc_title, smtc_artist, app_id):
+            logger.info(
+                "Ignored SMTC seek (%.1fs) from unrelated media [%s]: '%s' (%s) (active: %s)",
                 delta_sec,
-                smtc_artist,
+                app_id,
                 smtc_title,
+                smtc_artist,
                 self._current_track.display_name,
             )
             return

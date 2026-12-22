@@ -447,7 +447,10 @@ class TestSmtcTrackSkipAutoDetection:
             _quitting=False,
             _settings=AppSettings(auto_media_sync=auto_media_sync, auto_spot=auto_spot),
             _current_track=TrackInfo(title="7 Years", artist="Lukas Graham"),
+            _bound_smtc_app_id=None,
+            _bound_smtc_track=None,
             _pending_skip_track=None,
+            _pending_skip_app_id=None,
             _pending_skip_waiting_play=False,
             _smtc_skip_retry_count=0,
             _smtc_skip_timer=FakeTimer(),
@@ -467,10 +470,38 @@ class TestSmtcTrackSkipAutoDetection:
             paused_states.append(paused)
 
         stub.set_sync_paused = _set_sync_paused
+        stub._smtc_matches_active_track = MainWindow._smtc_matches_active_track.__get__(stub)
         stub._on_smtc_track_changed = MainWindow._on_smtc_track_changed.__get__(stub)
         stub._on_smtc_playback_changed = MainWindow._on_smtc_playback_changed.__get__(stub)
         stub._execute_smtc_skip_identify = MainWindow._execute_smtc_skip_identify.__get__(stub)
         return stub
+
+    def test_compact_alnum_matching_handles_punctuation_and_spacing_variants(self) -> None:
+        assert smtc_matches_track("MAI", "Milo j", TrackInfo(title="M.A.I", artist="Milo j")) is True
+        assert smtc_matches_track("Solifican 12", "Milo j", TrackInfo(title="Solifican12", artist="Milo j")) is True
+        assert smtc_matches_track("DISPARA ***", "Nicki Nicole y Milo J", TrackInfo(title="Dispara", artist="Nicki Nicole & Milo j")) is True
+
+    def test_bound_smtc_session_tracks_skip_even_with_album_video_title(self) -> None:
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
+        win._current_track = TrackInfo(title="Recordé", artist="Milo j")
+        win._bound_smtc_app_id = "Helium.Browser"
+        win._bound_smtc_track = ("La Vida Era Más Corta (Full Album)", "Milo J")
+
+        # Pause on bound album video works even though title != "Recordé"
+        win._on_smtc_playback_changed(False, "La Vida Era Más Corta (Full Album)", "Milo J", "Helium.Browser")
+        assert win._is_paused is True
+
+        # Skip from bound Helium session to next song triggers auto-spot
+        win._on_smtc_track_changed(
+            "DISPARA ***",
+            "Nicki Nicole y Milo J",
+            "La Vida Era Más Corta (Full Album)",
+            "Milo J",
+            True,
+            "Helium.Browser",
+        )
+        assert win._smtc_skip_timer.isActive() is True
+        assert win._pending_skip_track == ("DISPARA ***", "Nicki Nicole y Milo J")
 
     def test_smtc_skip_triggers_when_smtc_enabled_even_with_auto_spot_off(self) -> None:
         win = self._make_window_stub(auto_media_sync=True, auto_spot=False)
