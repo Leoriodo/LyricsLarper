@@ -23,6 +23,7 @@ from lyricslarper.audio import (
     normalize_float32_to_int16,
     normalize_pcm_int16,
 )
+from lyricslarper.game_profiles import compute_overlay_preset_position, match_game_profile
 from lyricslarper.lyrics import (
     LyricsCache,
     LyricsCandidate,
@@ -41,7 +42,7 @@ from lyricslarper.media_sync import (
 )
 from lyricslarper.models import AudioSourceMode, LyricLine, LyricsResult, TrackInfo
 from lyricslarper.nudge_store import NudgeStore
-from lyricslarper.settings import AppSettings, SettingsStore, clamp_rect_to_screens
+from lyricslarper.settings import AppSettings, GameOverlayProfile, SettingsStore, clamp_rect_to_screens
 from lyricslarper.shortcuts import generate_app_icon
 
 
@@ -526,7 +527,7 @@ class TestSmtcTrackSkipAutoDetection:
         win._on_smtc_track_changed("Mama Said", "Lukas Graham", "7 Years", "Lukas Graham", True)
 
         assert win._smtc_skip_timer.isActive() is True
-        assert win._smtc_skip_timer.last_ms == 900
+        assert win._smtc_skip_timer.last_ms == 550
         assert win._pending_skip_track == ("Mama Said", "Lukas Graham")
         assert win._is_paused is True
 
@@ -699,3 +700,58 @@ class TestSmtcTrackSkipAutoDetection:
         # Un-nudged base is now locked to 49.9s, while manual +0.5s nudge stays untouched!
         assert abs((win._current_track.match_offset + (1051.0 - win._capture_started_at)) - 49.9) < 0.01
         assert win._user_nudge_sec == 0.5
+
+
+class TestOptionalHotkeysAndGameProfiles:
+    def test_optional_hotkeys_default_empty_and_persist_when_set(self, tmp_path: Path) -> None:
+        store = SettingsStore(path=tmp_path / "settings.json")
+        defaults = store.load()
+        # Overlay, pause & nudge hotkeys must remain unset by default
+        assert defaults.overlay_hotkey == ""
+        assert defaults.pause_hotkey == ""
+        assert defaults.nudge_back_hotkey == ""
+        assert defaults.nudge_fwd_hotkey == ""
+        assert defaults.auto_game_overlay is False
+        assert defaults.get_game_profiles() == []
+
+        defaults.overlay_hotkey = "<ctrl>+<alt>+o"
+        defaults.pause_hotkey = "<ctrl>+<alt>+p"
+        defaults.nudge_back_hotkey = "<ctrl>+<alt>+["
+        defaults.nudge_fwd_hotkey = "<ctrl>+<alt>+]"
+        defaults.auto_game_overlay = True
+        defaults.set_game_profiles(
+            [
+                GameOverlayProfile("VALORANT-Win64-Shipping.exe", "Valorant", 120, 30, True),
+                GameOverlayProfile("cs2.exe", "CS2", 1350, 900, False),
+            ]
+        )
+        store.save(defaults)
+
+        reloaded = store.load()
+        assert reloaded.overlay_hotkey == "<ctrl>+<alt>+o"
+        assert reloaded.pause_hotkey == "<ctrl>+<alt>+p"
+        assert reloaded.nudge_back_hotkey == "<ctrl>+<alt>+["
+        assert reloaded.nudge_fwd_hotkey == "<ctrl>+<alt>+]"
+        assert reloaded.auto_game_overlay is True
+        profs = reloaded.get_game_profiles()
+        assert len(profs) == 2
+        assert profs[0].label == "Valorant"
+        assert (profs[0].overlay_x, profs[0].overlay_y) == (120, 30)
+        assert profs[1].click_through is False
+
+    def test_match_game_profile_and_preset_positions(self) -> None:
+        profiles = [
+            GameOverlayProfile("VALORANT-Win64-Shipping.exe", "Valorant", 100, 40, True, enabled=True),
+            GameOverlayProfile("deadlock.exe", "Deadlock", 40, 900, True, enabled=False),
+        ]
+        assert match_game_profile("valorant-win64-shipping.exe", profiles) == profiles[0]
+        assert match_game_profile("VALORANT-Win64-Shipping", profiles) == profiles[0]
+        assert match_game_profile("deadlock.exe", profiles) is None
+        assert match_game_profile("chrome.exe", profiles) is None
+
+        tl = compute_overlay_preset_position("top-left", (0, 0, 1920, 1080))
+        tc = compute_overlay_preset_position("top-center", (0, 0, 1920, 1080))
+        br = compute_overlay_preset_position("bottom-right", (0, 0, 1920, 1080))
+        assert tl == (28, 28)
+        assert tc == (700, 28)
+        assert br == (1372, 924)

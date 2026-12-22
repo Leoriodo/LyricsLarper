@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -61,21 +61,117 @@ def clamp_rect_to_screens(
 
 
 @dataclass
+class GameOverlayProfile:
+    """Saved Compact Overlay placement & Ghost Mode rule for a specific game executable."""
+
+    process_name: str
+    display_name: str = ""
+    overlay_x: int = 80
+    overlay_y: int = 40
+    click_through: bool = True
+    enabled: bool = True
+
+    @property
+    def label(self) -> str:
+        name = (self.display_name or "").strip()
+        if name:
+            return name
+        proc = (self.process_name or "").strip()
+        return proc[:-4] if proc.lower().endswith(".exe") else proc
+
+    def normalized(self) -> "GameOverlayProfile":
+        proc = (self.process_name or "").strip()
+        disp = (self.display_name or "").strip()
+        try:
+            ox = int(self.overlay_x)
+        except (TypeError, ValueError):
+            ox = 80
+        try:
+            oy = int(self.overlay_y)
+        except (TypeError, ValueError):
+            oy = 40
+        return GameOverlayProfile(
+            process_name=proc,
+            display_name=disp,
+            overlay_x=ox,
+            overlay_y=oy,
+            click_through=bool(self.click_through),
+            enabled=bool(self.enabled),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self.normalized())
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["GameOverlayProfile"]:
+        if isinstance(data, cls):
+            prof = data.normalized()
+            return prof if prof.process_name else None
+        if not isinstance(data, dict):
+            return None
+        proc = str(data.get("process_name") or "").strip()
+        if not proc:
+            return None
+        return cls(
+            process_name=proc,
+            display_name=str(data.get("display_name") or "").strip(),
+            overlay_x=data.get("overlay_x", 80),
+            overlay_y=data.get("overlay_y", 40),
+            click_through=bool(data.get("click_through", True)),
+            enabled=bool(data.get("enabled", True)),
+        ).normalized()
+
+
+@dataclass
 class AppSettings:
     """User preferences & window placement persisted across sessions."""
 
     identify_hotkey: str = DEFAULT_HOTKEY
     clickthrough_hotkey: str = DEFAULT_CLICKTHROUGH_HOTKEY
+    overlay_hotkey: str = ""
+    pause_hotkey: str = ""
+    nudge_back_hotkey: str = ""
+    nudge_fwd_hotkey: str = ""
     capture_duration: float = DEFAULT_CAPTURE_SECONDS
     audio_source: str = "system"  # "system" or "process" (also accepts legacy "discord")
     target_process: str = "Discord.exe"
     always_on_top: bool = False
     auto_spot: bool = False
     auto_media_sync: bool = True
+    auto_game_overlay: bool = False
+    game_profiles: list[dict[str, Any]] = field(default_factory=list)
     vocal_fallback_enabled: bool = True
     vocal_model_size: str = "small"  # "tiny", "base", "small"
     normal_geometry: Optional[list[int]] = None  # [x, y, w, h]
     overlay_position: Optional[list[int]] = None  # [x, y]
+
+    def get_game_profiles(self) -> list[GameOverlayProfile]:
+        out: list[GameOverlayProfile] = []
+        seen: set[str] = set()
+        for item in self.game_profiles or []:
+            prof = GameOverlayProfile.from_dict(item)
+            if prof is None:
+                continue
+            key = prof.process_name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(prof)
+        return out
+
+    def set_game_profiles(self, profiles: Sequence[GameOverlayProfile]) -> None:
+        cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in profiles:
+            prof = GameOverlayProfile.from_dict(item)
+            if prof is None:
+                continue
+            key = prof.process_name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(prof.to_dict())
+        self.game_profiles = cleaned
 
     def normalized(self) -> "AppSettings":
         src = (self.audio_source or "system").strip().lower()
@@ -87,6 +183,10 @@ class AppSettings:
         target_proc = (self.target_process or "Discord.exe").strip() or "Discord.exe"
         id_hk = (self.identify_hotkey or DEFAULT_HOTKEY).strip() or DEFAULT_HOTKEY
         ct_hk = (self.clickthrough_hotkey or "").strip()
+        ov_hk = (self.overlay_hotkey or "").strip()
+        pause_hk = (self.pause_hotkey or "").strip()
+        nb_hk = (self.nudge_back_hotkey or "").strip()
+        nf_hk = (self.nudge_fwd_hotkey or "").strip()
 
         model_size = (self.vocal_model_size or "small").strip().lower()
         if model_size not in ("tiny", "base", "small"):
@@ -111,15 +211,23 @@ class AppSettings:
             except (TypeError, ValueError):
                 ov_pos = None
 
+        norm_profiles = [p.to_dict() for p in self.get_game_profiles()]
+
         return AppSettings(
             identify_hotkey=id_hk,
             clickthrough_hotkey=ct_hk,
+            overlay_hotkey=ov_hk,
+            pause_hotkey=pause_hk,
+            nudge_back_hotkey=nb_hk,
+            nudge_fwd_hotkey=nf_hk,
             capture_duration=dur,
             audio_source=src,
             target_process=target_proc,
             always_on_top=bool(self.always_on_top),
             auto_spot=bool(self.auto_spot),
             auto_media_sync=bool(self.auto_media_sync),
+            auto_game_overlay=bool(self.auto_game_overlay),
+            game_profiles=norm_profiles,
             vocal_fallback_enabled=bool(self.vocal_fallback_enabled),
             vocal_model_size=model_size,
             normal_geometry=norm_geom,
@@ -133,15 +241,24 @@ class AppSettings:
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
         if not isinstance(data, dict):
             return cls()
+        raw_profiles = data.get("game_profiles")
+        if not isinstance(raw_profiles, list):
+            raw_profiles = []
         return cls(
             identify_hotkey=str(data.get("identify_hotkey", DEFAULT_HOTKEY)),
             clickthrough_hotkey=str(data.get("clickthrough_hotkey", DEFAULT_CLICKTHROUGH_HOTKEY)),
+            overlay_hotkey=str(data.get("overlay_hotkey", "")),
+            pause_hotkey=str(data.get("pause_hotkey", "")),
+            nudge_back_hotkey=str(data.get("nudge_back_hotkey", "")),
+            nudge_fwd_hotkey=str(data.get("nudge_fwd_hotkey", "")),
             capture_duration=data.get("capture_duration", DEFAULT_CAPTURE_SECONDS),
             audio_source=str(data.get("audio_source", "system")),
             target_process=str(data.get("target_process", "Discord.exe")),
             always_on_top=bool(data.get("always_on_top", False)),
             auto_spot=bool(data.get("auto_spot", False)),
             auto_media_sync=bool(data.get("auto_media_sync", True)),
+            auto_game_overlay=bool(data.get("auto_game_overlay", False)),
+            game_profiles=raw_profiles,
             vocal_fallback_enabled=bool(data.get("vocal_fallback_enabled", True)),
             vocal_model_size=str(data.get("vocal_model_size", "small")),
             normal_geometry=data.get("normal_geometry"),

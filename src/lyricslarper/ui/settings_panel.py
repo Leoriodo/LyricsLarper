@@ -9,6 +9,7 @@ from typing import Optional
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -24,9 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_VERSION, GITHUB_URL
+from ..game_profiles import compute_overlay_preset_position, list_running_windowed_apps
 from ..history import get_app_data_dir
 from ..media_sync import is_smtc_available
-from ..settings import AppSettings
+from ..settings import AppSettings, GameOverlayProfile
 from ..shortcuts import install_shortcuts, is_startup_enabled, set_startup_enabled
 from ..updater import UpdateInfo, check_for_updates, download_and_apply_update
 from ..vocal_fallback import download_whisper_model, is_model_downloaded, is_whisper_available
@@ -95,7 +97,7 @@ class SettingsPanel(QWidget):
     """Interactive General Settings view inside MainWindow."""
 
     settings_changed = Signal(object)  # AppSettings
-    hotkeys_apply_requested = Signal(str, str)  # (identify_hotkey, clickthrough_hotkey)
+    hotkeys_apply_requested = Signal(dict)  # {identify, clickthrough, overlay, pause, nudge_back, nudge_fwd}
     back_requested = Signal()
     switch_to_theme = Signal()
     status_message = Signal(str)
@@ -252,13 +254,31 @@ class SettingsPanel(QWidget):
         ct_row = QHBoxLayout()
         ct_row.setSpacing(6)
         ct_tag = QLabel("Click-Through:", body)
-        ct_tag.setFixedWidth(90)
+        ct_tag.setFixedWidth(96)
         ct_row.addWidget(ct_tag)
         self._clickthrough_hk_edit = QLineEdit(body)
         self._clickthrough_hk_edit.setObjectName("HistorySearchInput")
         self._clickthrough_hk_edit.setPlaceholderText("<ctrl>+<alt>+t")
         ct_row.addWidget(self._clickthrough_hk_edit, 1)
         layout.addLayout(ct_row)
+
+        def _make_opt_hk_row(label: str, placeholder: str) -> QLineEdit:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            tag = QLabel(label, body)
+            tag.setFixedWidth(96)
+            row.addWidget(tag)
+            edit = QLineEdit(body)
+            edit.setObjectName("HistorySearchInput")
+            edit.setPlaceholderText(placeholder)
+            row.addWidget(edit, 1)
+            layout.addLayout(row)
+            return edit
+
+        self._overlay_hk_edit = _make_opt_hk_row("Overlay Mode:", "Optional (e.g. <ctrl>+<alt>+o)")
+        self._pause_hk_edit = _make_opt_hk_row("Play / Pause:", "Optional (e.g. <ctrl>+<alt>+p)")
+        self._nudge_back_hk_edit = _make_opt_hk_row("Nudge -0.5s:", "Optional (e.g. <ctrl>+<alt>+[)")
+        self._nudge_fwd_hk_edit = _make_opt_hk_row("Nudge +0.5s:", "Optional (e.g. <ctrl>+<alt>+])")
 
         apply_hk_row = QHBoxLayout()
         apply_hk_row.addStretch(1)
@@ -309,6 +329,83 @@ class SettingsPanel(QWidget):
             self._smtc_cb.setToolTip("Requires winrt-Windows.Media.Control on Windows")
         self._smtc_cb.toggled.connect(self._on_smtc_toggled)
         layout.addWidget(self._smtc_cb)
+
+        # 4b. Per-Game Overlay Profiles
+        gp_lbl = QLabel("Game Overlay Profiles", body)
+        gp_lbl.setObjectName("SettingSectionLabel")
+        layout.addWidget(gp_lbl)
+
+        self._auto_game_overlay_cb = QCheckBox(
+            "Auto-activate Overlay Mode when a profiled game is active", body
+        )
+        self._auto_game_overlay_cb.setObjectName("ThemeCheckBox")
+        self._auto_game_overlay_cb.toggled.connect(self._on_auto_game_overlay_toggled)
+        layout.addWidget(self._auto_game_overlay_cb)
+
+        gp_hint = QLabel(
+            "Set a custom overlay spot per game. While a game is active, toggle Click-Through off and drag the overlay to save its position automatically.",
+            body,
+        )
+        gp_hint.setObjectName("ThemeSubtleHint")
+        gp_hint.setWordWrap(True)
+        layout.addWidget(gp_hint)
+
+        gp_add_row1 = QHBoxLayout()
+        gp_add_row1.setSpacing(6)
+        self._gp_proc_combo = QComboBox(body)
+        self._gp_proc_combo.setObjectName("ThemeCombo")
+        self._gp_proc_combo.setEditable(True)
+        self._gp_proc_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self._gp_proc_combo.lineEdit() is not None:
+            self._gp_proc_combo.lineEdit().setPlaceholderText("Game .exe (e.g. VALORANT.exe, cs2.exe)")
+        self._gp_proc_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._gp_proc_combo.installEventFilter(self._no_wheel_filter)
+        gp_add_row1.addWidget(self._gp_proc_combo, 1)
+
+        gp_refresh_btn = QPushButton("↻", body)
+        gp_refresh_btn.setObjectName("ActionBtn")
+        gp_refresh_btn.setFixedWidth(30)
+        gp_refresh_btn.setToolTip("Refresh running games & apps")
+        gp_refresh_btn.clicked.connect(self._refresh_running_games_combo)
+        gp_add_row1.addWidget(gp_refresh_btn)
+        layout.addLayout(gp_add_row1)
+
+        gp_add_row2 = QHBoxLayout()
+        gp_add_row2.setSpacing(6)
+        self._gp_pos_combo = QComboBox(body)
+        self._gp_pos_combo.setObjectName("ThemeCombo")
+        for key, label in (
+            ("current", "Current Overlay Pos"),
+            ("top-center", "Top-Center"),
+            ("top-left", "Top-Left"),
+            ("top-right", "Top-Right"),
+            ("bottom-center", "Bottom-Center"),
+            ("bottom-left", "Bottom-Left"),
+            ("bottom-right", "Bottom-Right"),
+        ):
+            self._gp_pos_combo.addItem(label, key)
+        self._gp_pos_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._gp_pos_combo.installEventFilter(self._no_wheel_filter)
+        gp_add_row2.addWidget(self._gp_pos_combo, 1)
+
+        self._gp_ghost_cb = QCheckBox("Ghost", body)
+        self._gp_ghost_cb.setObjectName("ThemeCheckBox")
+        self._gp_ghost_cb.setChecked(True)
+        self._gp_ghost_cb.setToolTip("Auto-enable Click-Through Ghost Mode for this game")
+        gp_add_row2.addWidget(self._gp_ghost_cb)
+
+        gp_add_btn = QPushButton("+ Add", body)
+        gp_add_btn.setObjectName("ActionBtn")
+        gp_add_btn.clicked.connect(self._on_add_game_profile)
+        gp_add_row2.addWidget(gp_add_btn)
+        layout.addLayout(gp_add_row2)
+
+        self._gp_list_container = QWidget(body)
+        self._gp_list_layout = QVBoxLayout(self._gp_list_container)
+        self._gp_list_layout.setContentsMargins(0, 2, 0, 2)
+        self._gp_list_layout.setSpacing(6)
+        layout.addWidget(self._gp_list_container)
+        self._refresh_running_games_combo()
 
         # 5. Windows Integration
         win_lbl = QLabel("Windows Integration", body)
@@ -410,6 +507,10 @@ class SettingsPanel(QWidget):
 
         self._identify_hk_edit.setText(self._settings.identify_hotkey)
         self._clickthrough_hk_edit.setText(self._settings.clickthrough_hotkey)
+        self._overlay_hk_edit.setText(self._settings.overlay_hotkey)
+        self._pause_hk_edit.setText(self._settings.pause_hotkey)
+        self._nudge_back_hk_edit.setText(self._settings.nudge_back_hotkey)
+        self._nudge_fwd_hk_edit.setText(self._settings.nudge_fwd_hotkey)
 
         tenths = int(round(self._settings.capture_duration * 10))
         self._dur_slider.blockSignals(True)
@@ -424,6 +525,11 @@ class SettingsPanel(QWidget):
         self._smtc_cb.blockSignals(True)
         self._smtc_cb.setChecked(self._settings.auto_media_sync)
         self._smtc_cb.blockSignals(False)
+
+        self._auto_game_overlay_cb.blockSignals(True)
+        self._auto_game_overlay_cb.setChecked(self._settings.auto_game_overlay)
+        self._auto_game_overlay_cb.blockSignals(False)
+        self._rebuild_game_profiles_list()
 
     def _update_ai_badge(self) -> None:
         if not is_whisper_available():
@@ -501,12 +607,29 @@ class SettingsPanel(QWidget):
     def _on_apply_hotkeys(self) -> None:
         id_hk = self._identify_hk_edit.text().strip()
         ct_hk = self._clickthrough_hk_edit.text().strip()
+        ov_hk = self._overlay_hk_edit.text().strip()
+        pause_hk = self._pause_hk_edit.text().strip()
+        nb_hk = self._nudge_back_hk_edit.text().strip()
+        nf_hk = self._nudge_fwd_hk_edit.text().strip()
         if not id_hk:
             self.status_message.emit("Identify hotkey cannot be empty")
             return
         self._settings.identify_hotkey = id_hk
         self._settings.clickthrough_hotkey = ct_hk
-        self.hotkeys_apply_requested.emit(id_hk, ct_hk)
+        self._settings.overlay_hotkey = ov_hk
+        self._settings.pause_hotkey = pause_hk
+        self._settings.nudge_back_hotkey = nb_hk
+        self._settings.nudge_fwd_hotkey = nf_hk
+        self.hotkeys_apply_requested.emit(
+            {
+                "identify": id_hk,
+                "clickthrough": ct_hk,
+                "overlay": ov_hk,
+                "pause": pause_hk,
+                "nudge_back": nb_hk,
+                "nudge_fwd": nf_hk,
+            }
+        )
         self.settings_changed.emit(self._settings.normalized())
 
     def _on_duration_changed(self, value: int) -> None:
@@ -524,6 +647,172 @@ class SettingsPanel(QWidget):
     def _on_smtc_toggled(self, checked: bool) -> None:
         self._settings.auto_media_sync = bool(checked)
         self.settings_changed.emit(self._settings.normalized())
+
+    def _on_auto_game_overlay_toggled(self, checked: bool) -> None:
+        self._settings.auto_game_overlay = bool(checked)
+        self.settings_changed.emit(self._settings.normalized())
+
+    def _refresh_running_games_combo(self) -> None:
+        current_text = self._gp_proc_combo.currentText().strip()
+        self._gp_proc_combo.clear()
+        for proc_name, title in list_running_windowed_apps():
+            short_title = title[:28] + "…" if len(title) > 29 else title
+            self._gp_proc_combo.addItem(f"{proc_name}  ({short_title})", (proc_name, title))
+        self._gp_proc_combo.setCurrentText(current_text)
+
+    def _primary_screen_rect(self) -> tuple[int, int, int, int]:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            return (g.x(), g.y(), g.width(), g.height())
+        return (0, 0, 1920, 1080)
+
+    def _resolve_profile_pos(self, preset_key: str) -> tuple[int, int]:
+        if preset_key == "current" and self._settings.overlay_position:
+            return (int(self._settings.overlay_position[0]), int(self._settings.overlay_position[1]))
+        return compute_overlay_preset_position(
+            "top-center" if preset_key == "current" else preset_key,
+            self._primary_screen_rect(),
+        )
+
+    def _on_add_game_profile(self) -> None:
+        idx = self._gp_proc_combo.currentIndex()
+        raw_text = self._gp_proc_combo.currentText().strip()
+        proc_name = ""
+        disp_name = ""
+        if idx >= 0 and raw_text == self._gp_proc_combo.itemText(idx):
+            data = self._gp_proc_combo.itemData(idx)
+            if isinstance(data, tuple) and len(data) == 2:
+                proc_name, disp_name = str(data[0]).strip(), str(data[1]).strip()
+        if not proc_name:
+            proc_name = raw_text.split("  (", 1)[0].strip()
+        if not proc_name:
+            self.status_message.emit("Pick a running app or type a game .exe first")
+            return
+        if not proc_name.lower().endswith(".exe"):
+            proc_name += ".exe"
+        if len(disp_name) > 26:
+            disp_name = ""
+
+        preset_key = str(self._gp_pos_combo.currentData() or "current")
+        ox, oy = self._resolve_profile_pos(preset_key)
+        ghost = self._gp_ghost_cb.isChecked()
+
+        profiles = [
+            p for p in self._settings.get_game_profiles()
+            if p.process_name.lower() != proc_name.lower()
+        ]
+        profiles.append(
+            GameOverlayProfile(
+                process_name=proc_name,
+                display_name=disp_name,
+                overlay_x=ox,
+                overlay_y=oy,
+                click_through=ghost,
+                enabled=True,
+            )
+        )
+        self._settings.set_game_profiles(profiles)
+        if not self._settings.auto_game_overlay:
+            self._settings.auto_game_overlay = True
+            self._auto_game_overlay_cb.blockSignals(True)
+            self._auto_game_overlay_cb.setChecked(True)
+            self._auto_game_overlay_cb.blockSignals(False)
+        self._gp_proc_combo.setCurrentText("")
+        self._rebuild_game_profiles_list()
+        self.settings_changed.emit(self._settings.normalized())
+        self.status_message.emit(f"Saved game profile: {proc_name} ({ox}, {oy})")
+
+    def _rebuild_game_profiles_list(self) -> None:
+        while self._gp_list_layout.count():
+            item = self._gp_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        profiles = self._settings.get_game_profiles()
+        if not profiles:
+            empty = QLabel("No game profiles yet.", self._gp_list_container)
+            empty.setObjectName("ThemeSubtleHint")
+            self._gp_list_layout.addWidget(empty)
+            return
+
+        for prof in profiles:
+            card = QFrame(self._gp_list_container)
+            card.setObjectName("HistoryCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(10, 6, 8, 6)
+            row.setSpacing(6)
+
+            meta = QLabel(
+                f"<b>{prof.label}</b>  <span style='color:rgba(255,255,255,0.55);'>"
+                f"{prof.process_name} • ({prof.overlay_x}, {prof.overlay_y})</span>",
+                card,
+            )
+            meta.setTextFormat(Qt.TextFormat.RichText)
+            row.addWidget(meta, 1)
+
+            ghost_cb = QCheckBox("Ghost", card)
+            ghost_cb.setObjectName("ThemeCheckBox")
+            ghost_cb.setChecked(prof.click_through)
+            ghost_cb.toggled.connect(
+                lambda checked, pname=prof.process_name: self._on_toggle_profile_ghost(pname, checked)
+            )
+            row.addWidget(ghost_cb)
+
+            snap_btn = QPushButton("Set Pos", card)
+            snap_btn.setObjectName("ActionBtn")
+            snap_btn.setToolTip("Save current Overlay position to this game")
+            snap_btn.clicked.connect(
+                lambda _=False, pname=prof.process_name: self._on_snap_profile_pos(pname)
+            )
+            row.addWidget(snap_btn)
+
+            del_btn = QPushButton("×", card)
+            del_btn.setObjectName("ActionBtn")
+            del_btn.setFixedWidth(26)
+            del_btn.setToolTip("Remove game profile")
+            del_btn.clicked.connect(
+                lambda _=False, pname=prof.process_name: self._on_delete_game_profile(pname)
+            )
+            row.addWidget(del_btn)
+
+            self._gp_list_layout.addWidget(card)
+
+    def _on_toggle_profile_ghost(self, proc_name: str, ghost: bool) -> None:
+        profiles = self._settings.get_game_profiles()
+        for p in profiles:
+            if p.process_name.lower() == proc_name.lower():
+                p.click_through = bool(ghost)
+                break
+        self._settings.set_game_profiles(profiles)
+        self.settings_changed.emit(self._settings.normalized())
+
+    def _on_snap_profile_pos(self, proc_name: str) -> None:
+        if not self._settings.overlay_position:
+            self.status_message.emit("Move the Overlay once first to capture its position")
+            return
+        ox, oy = int(self._settings.overlay_position[0]), int(self._settings.overlay_position[1])
+        profiles = self._settings.get_game_profiles()
+        for p in profiles:
+            if p.process_name.lower() == proc_name.lower():
+                p.overlay_x = ox
+                p.overlay_y = oy
+                break
+        self._settings.set_game_profiles(profiles)
+        self._rebuild_game_profiles_list()
+        self.settings_changed.emit(self._settings.normalized())
+        self.status_message.emit(f"Updated {proc_name} overlay position to ({ox}, {oy})")
+
+    def _on_delete_game_profile(self, proc_name: str) -> None:
+        profiles = [
+            p for p in self._settings.get_game_profiles()
+            if p.process_name.lower() != proc_name.lower()
+        ]
+        self._settings.set_game_profiles(profiles)
+        self._rebuild_game_profiles_list()
+        self.settings_changed.emit(self._settings.normalized())
+        self.status_message.emit(f"Removed profile: {proc_name}")
 
     def _on_startup_toggled(self, checked: bool) -> None:
         ok = set_startup_enabled(bool(checked))
@@ -649,9 +938,14 @@ class SettingsPanel(QWidget):
     def _on_update_install_completed(self, ok: bool, message: str) -> None:
         self._upd_bar.setVisible(False)
         if not ok and message == "frozen" and self._pending_update is not None:
-            webbrowser.open(self._pending_update.release_url or GITHUB_URL)
-            self._upd_status_lbl.setText("Opened GitHub release page to download the new installer.")
-            self.status_message.emit("Opened release download page")
+            url = (
+                self._pending_update.exe_download_url
+                or self._pending_update.release_url
+                or GITHUB_URL
+            )
+            webbrowser.open(url)
+            self._upd_status_lbl.setText("Opened download link for the new standalone Windows build.")
+            self.status_message.emit("Opened standalone release download")
             return
         self._upd_status_lbl.setText(message)
         self.status_message.emit(message)

@@ -552,13 +552,22 @@ class LyricsFetcher:
         )
         try:
             assert client is not None
-            # 1. Exact lookup via /api/get (raw, then cleaned / '&' collab variants without strict album)
+            # 1. Exact lookup via /api/get (prefer '&'-normalized collab first when Spanish ' y ' appears)
             attempts: list[tuple[str, str, str]] = []
-            for cand in (
-                (track.title, track.artist, track.album),
-                (cleaned_title, cleaned_artist, ""),
-                (cleaned_title, amp_artist, ""),
-            ):
+            raw_candidates = (
+                [
+                    (cleaned_title, amp_artist, track.album),
+                    (cleaned_title, amp_artist, ""),
+                    (track.title, track.artist, track.album),
+                    (cleaned_title, cleaned_artist, ""),
+                ]
+                if amp_artist != cleaned_artist
+                else [
+                    (track.title, track.artist, track.album),
+                    (cleaned_title, cleaned_artist, ""),
+                ]
+            )
+            for cand in raw_candidates:
                 if cand[0] and cand not in attempts:
                     attempts.append(cand)
 

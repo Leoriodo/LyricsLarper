@@ -390,6 +390,12 @@ class WindowsMediaObserver(QObject):
 
     def stop(self) -> None:
         self._stop_event.set()
+        wake_cb = getattr(self, "_wake_loop_cb", None)
+        if callable(wake_cb):
+            try:
+                wake_cb()
+            except Exception:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
@@ -406,7 +412,59 @@ class WindowsMediaObserver(QObject):
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         )
 
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
+
+        def _signal_wake(*_args) -> None:
+            try:
+                loop.call_soon_threadsafe(wake_event.set)
+            except Exception:
+                pass
+
+        self._wake_loop_cb = _signal_wake
+
         manager = None
+        mgr_tokens: list[tuple[str, object]] = []
+        # app_id -> (session_obj, [(event_name, token), ...])
+        session_event_hooks: dict[str, tuple[object, list[tuple[str, object]]]] = {}
+
+        def _detach_session_hooks(app_id: str) -> None:
+            hook = session_event_hooks.pop(app_id, None)
+            if not hook:
+                return
+            sess_obj, tokens = hook
+            for ev_name, tok in tokens:
+                try:
+                    getattr(sess_obj, f"remove_{ev_name}")(tok)
+                except Exception:
+                    pass
+
+        def _detach_all_hooks() -> None:
+            for aid in list(session_event_hooks.keys()):
+                _detach_session_hooks(aid)
+            nonlocal manager
+            if manager is not None:
+                for ev_name, tok in mgr_tokens:
+                    try:
+                        getattr(manager, f"remove_{ev_name}")(tok)
+                    except Exception:
+                        pass
+            mgr_tokens.clear()
+
+        def _attach_session_hooks(app_id: str, session_obj: object) -> None:
+            if app_id in session_event_hooks:
+                return
+            tokens: list[tuple[str, object]] = []
+            for ev_name in ("media_properties_changed", "playback_info_changed"):
+                adder = getattr(session_obj, f"add_{ev_name}", None)
+                if callable(adder):
+                    try:
+                        tokens.append((ev_name, adder(_signal_wake)))
+                    except Exception:
+                        pass
+            if tokens:
+                session_event_hooks[app_id] = (session_obj, tokens)
+
         # Track per-session (app_id) playback, metadata & timeline independently so unrelated
         # tabs/apps never overwrite each other's state.
         session_playing: dict[str, bool] = {}
@@ -417,221 +475,251 @@ class WindowsMediaObserver(QObject):
         logged_apps: set[str] = set()
         consecutive_prop_timeouts: dict[str, int] = {}
 
-        while not self._stop_event.is_set():
-            try:
-                if manager is None:
-                    try:
-                        manager = await asyncio.wait_for(
-                            SessionManager.request_async(), timeout=3.0
-                        )
-                        logger.info("SMTC observer started")
-                    except Exception as exc:
-                        logger.warning("SMTC SessionManager unavailable (retrying): %s", exc)
-                        self._stop_event.wait(2.0)
-                        continue
-
-                if self._enabled:
-                    sessions = []
-                    try:
-                        all_sessions = manager.get_sessions()
-                        if all_sessions:
-                            sessions = list(all_sessions)
-                    except Exception as exc:
-                        logger.warning("SMTC get_sessions failed (re-acquiring manager): %s", exc)
-                        manager = None
-                        self._stop_event.wait(1.0)
-                        continue
-                    if not sessions:
+        try:
+            while not self._stop_event.is_set():
+                any_playing = False
+                try:
+                    if manager is None:
                         try:
-                            cur = manager.get_current_session()
-                            if cur is not None:
-                                sessions = [cur]
-                        except Exception:
-                            pass
-
-                    active_ids: set[str] = set()
-                    seen_app_counts: dict[str, int] = {}
-                    live_snapshot: dict[str, SmtcSessionInfo] = {}
-                    now_mono = time.monotonic()
-                    now_utc = datetime.now(timezone.utc)
-
-                    for idx, session in enumerate(sessions):
-                        try:
-                            raw_app_id = str(
-                                getattr(session, "source_app_user_model_id", "") or f"session-{idx}"
+                            manager = await asyncio.wait_for(
+                                SessionManager.request_async(), timeout=3.0
                             )
-                            count = seen_app_counts.get(raw_app_id, 0)
-                            seen_app_counts[raw_app_id] = count + 1
-                            app_id = raw_app_id if count == 0 else f"{raw_app_id}#{count}"
-                            active_ids.add(app_id)
-                            session_last_seen[app_id] = now_mono
-
-                            title = ""
-                            artist = ""
-                            album = ""
-                            props_ok = False
-                            try:
-                                props = await asyncio.wait_for(
-                                    session.try_get_media_properties_async(),
-                                    timeout=SMTC_CALL_TIMEOUT_SEC,
-                                )
-                                if props is not None:
-                                    title = (props.title or "").strip()
-                                    artist = (props.artist or "").strip()
-                                    album = (getattr(props, "album_title", "") or "").strip()
-                                    props_ok = True
-                                consecutive_prop_timeouts.pop(app_id, None)
-                            except asyncio.TimeoutError:
-                                n_to = consecutive_prop_timeouts.get(app_id, 0) + 1
-                                consecutive_prop_timeouts[app_id] = n_to
-                                if n_to in (1, 10):
-                                    logger.warning(
-                                        "SMTC media properties timed out for %s (count=%d)",
-                                        app_id,
-                                        n_to,
-                                    )
-                            except Exception as exc:
-                                logger.debug("SMTC media properties error for %s: %s", app_id, exc)
-
-                            info = session.get_playback_info()
-                            status = info.playback_status if info is not None else None
-                            if status == PlaybackStatus.PLAYING:
-                                is_playing: Optional[bool] = True
-                            elif status in (PlaybackStatus.PAUSED, PlaybackStatus.STOPPED):
-                                is_playing = False
-                            else:
-                                is_playing = None
-
-                            prev_key = session_track.get(app_id)
-                            eff_title = title or (prev_key[0] if prev_key and not props_ok else "")
-                            eff_artist = artist or (prev_key[1] if prev_key and not props_ok else "")
-
-                            # Read timeline up front so snapshots always carry accurate pos/end
-                            live_pos: Optional[float] = None
-                            end_sec = 0.0
-                            if is_playing is not None and eff_title:
-                                try:
-                                    tl = session.get_timeline_properties()
-                                    if tl is not None:
-                                        pos_td = getattr(tl, "position", None)
-                                        end_td = getattr(tl, "end_time", None)
-                                        upd_dt = getattr(tl, "last_updated_time", None)
-                                        pos_sec = pos_td.total_seconds() if pos_td is not None else 0.0
-                                        end_sec = end_td.total_seconds() if end_td is not None else 0.0
-                                        live_pos = compute_smtc_live_position(
-                                            position_sec=pos_sec,
-                                            end_sec=end_sec,
-                                            last_updated_utc=upd_dt,
-                                            is_playing=is_playing,
-                                            now_utc=now_utc,
-                                        )
-                                except Exception:
-                                    pass
-
-                            if eff_title:
-                                live_snapshot[app_id] = SmtcSessionInfo(
-                                    app_id=app_id,
-                                    title=eff_title,
-                                    artist=eff_artist,
-                                    album=album,
-                                    is_playing=is_playing,
-                                    live_pos_sec=live_pos,
-                                    end_sec=end_sec,
-                                    pos_mono_ts=now_mono if live_pos is not None else 0.0,
-                                )
-                                if app_id not in logged_apps:
-                                    logged_apps.add(app_id)
-                                    logger.info(
-                                        "SMTC detected session [%s]: '%s' — '%s' (playing=%s)",
-                                        app_id,
-                                        eff_title,
-                                        eff_artist,
-                                        is_playing,
-                                    )
-
-                            # 1. Detect track changes BEFORE play/pause changes so track skips
-                            #    don't emit a misleading pause on the new track title first.
-                            track_changed = False
-                            if title:
-                                key = (title, artist)
-                                if prev_key is not None and not is_same_smtc_track(
-                                    title, artist, prev_key[0], prev_key[1]
-                                ):
-                                    track_changed = True
-                                    session_timeline.pop(app_id, None)
-                                    logger.info(
-                                        "SMTC track change [%s]: '%s' (%s) -> '%s' (%s) [playing=%s]",
-                                        app_id,
-                                        prev_key[0],
-                                        prev_key[1],
-                                        title,
-                                        artist,
-                                        is_playing is not False,
-                                    )
-                                    self.media_track_changed.emit(
-                                        title,
-                                        artist,
-                                        prev_key[0],
-                                        prev_key[1],
-                                        is_playing is not False,
-                                        app_id,
-                                    )
-                                    session_track[app_id] = key
-                                elif prev_key is None or artist or not prev_key[1]:
-                                    session_track[app_id] = key
-
-                            # 2. Detect play / pause transitions (only when we have a known title)
-                            prev_playing = session_playing.get(app_id)
-                            if is_playing is not None and eff_title:
-                                if not track_changed and prev_playing is not None and is_playing != prev_playing:
-                                    logger.info(
-                                        "SMTC playback [%s]: %s — '%s' (%s)",
-                                        app_id,
-                                        "PLAYING" if is_playing else "PAUSED",
-                                        eff_title,
-                                        eff_artist,
-                                    )
-                                    self.playback_playing_changed.emit(
-                                        is_playing, eff_title, eff_artist, app_id
-                                    )
-                                session_playing[app_id] = is_playing
-
-                            # 3. Detect forward/rewind seeks from timeline position
-                            if not track_changed and is_playing is not None and live_pos is not None and eff_title:
-                                prev_tl = session_timeline.get(app_id)
-                                if prev_tl is not None:
-                                    prev_pos, prev_mono, prev_tl_playing = prev_tl
-                                    delta = detect_smtc_seek_delta(
-                                        prev_pos=prev_pos,
-                                        curr_pos=live_pos,
-                                        dt_sec=now_mono - prev_mono,
-                                        prev_playing=prev_tl_playing,
-                                        curr_playing=is_playing,
-                                    )
-                                    if delta is not None:
-                                        self.media_seeked.emit(
-                                            delta, live_pos, eff_title, eff_artist, app_id
-                                        )
-                                session_timeline[app_id] = (live_pos, now_mono, is_playing)
+                            for ev_name in ("sessions_changed", "current_session_changed"):
+                                adder = getattr(manager, f"add_{ev_name}", None)
+                                if callable(adder):
+                                    try:
+                                        mgr_tokens.append((ev_name, adder(_signal_wake)))
+                                    except Exception:
+                                        pass
+                            logger.info("SMTC observer started (event-driven)")
                         except Exception as exc:
-                            logger.debug("SMTC session poll error: %s", exc)
+                            logger.warning("SMTC SessionManager unavailable (retrying): %s", exc)
+                            self._stop_event.wait(2.0)
                             continue
 
-                    with self._snapshot_lock:
-                        self._sessions_snapshot = live_snapshot
+                    if self._enabled:
+                        sessions = []
+                        try:
+                            all_sessions = manager.get_sessions()
+                            if all_sessions:
+                                sessions = list(all_sessions)
+                        except Exception as exc:
+                            logger.warning("SMTC get_sessions failed (re-acquiring manager): %s", exc)
+                            _detach_all_hooks()
+                            manager = None
+                            self._stop_event.wait(1.0)
+                            continue
+                        if not sessions:
+                            try:
+                                cur = manager.get_current_session()
+                                if cur is not None:
+                                    sessions = [cur]
+                            except Exception:
+                                pass
 
-                    # Prune closed sessions ONLY after a grace period so brief Chromium/YouTube
-                    # session teardowns during track switches never erase prev_key!
-                    for stale_id in list(session_last_seen.keys()):
-                        if stale_id not in active_ids:
-                            session_timeline.pop(stale_id, None)
-                            if now_mono - session_last_seen[stale_id] >= SESSION_STALE_GRACE_SEC:
-                                session_last_seen.pop(stale_id, None)
-                                session_playing.pop(stale_id, None)
-                                session_track.pop(stale_id, None)
-                                consecutive_prop_timeouts.pop(stale_id, None)
-            except Exception as exc:
-                logger.warning("SMTC poll tick error: %s", exc)
+                        active_ids: set[str] = set()
+                        seen_app_counts: dict[str, int] = {}
+                        live_snapshot: dict[str, SmtcSessionInfo] = {}
+                        now_mono = time.monotonic()
+                        now_utc = datetime.now(timezone.utc)
 
-            # Interruptible sleep
-            self._stop_event.wait(self._poll_interval)
+                        for idx, session in enumerate(sessions):
+                            try:
+                                raw_app_id = str(
+                                    getattr(session, "source_app_user_model_id", "") or f"session-{idx}"
+                                )
+                                count = seen_app_counts.get(raw_app_id, 0)
+                                seen_app_counts[raw_app_id] = count + 1
+                                app_id = raw_app_id if count == 0 else f"{raw_app_id}#{count}"
+                                active_ids.add(app_id)
+                                session_last_seen[app_id] = now_mono
+                                _attach_session_hooks(app_id, session)
+
+                                title = ""
+                                artist = ""
+                                album = ""
+                                props_ok = False
+                                try:
+                                    props = await asyncio.wait_for(
+                                        session.try_get_media_properties_async(),
+                                        timeout=SMTC_CALL_TIMEOUT_SEC,
+                                    )
+                                    if props is not None:
+                                        title = (props.title or "").strip()
+                                        artist = (props.artist or "").strip()
+                                        album = (getattr(props, "album_title", "") or "").strip()
+                                        props_ok = True
+                                    consecutive_prop_timeouts.pop(app_id, None)
+                                except asyncio.TimeoutError:
+                                    n_to = consecutive_prop_timeouts.get(app_id, 0) + 1
+                                    consecutive_prop_timeouts[app_id] = n_to
+                                    if n_to in (1, 10):
+                                        logger.warning(
+                                            "SMTC media properties timed out for %s (count=%d)",
+                                            app_id,
+                                            n_to,
+                                        )
+                                except Exception as exc:
+                                    logger.debug("SMTC media properties error for %s: %s", app_id, exc)
+
+                                info = session.get_playback_info()
+                                status = info.playback_status if info is not None else None
+                                if status == PlaybackStatus.PLAYING:
+                                    is_playing: Optional[bool] = True
+                                    any_playing = True
+                                elif status in (PlaybackStatus.PAUSED, PlaybackStatus.STOPPED):
+                                    is_playing = False
+                                else:
+                                    is_playing = None
+
+                                prev_key = session_track.get(app_id)
+                                eff_title = title or (prev_key[0] if prev_key and not props_ok else "")
+                                eff_artist = artist or (prev_key[1] if prev_key and not props_ok else "")
+
+                                # Read timeline up front so snapshots always carry accurate pos/end
+                                live_pos: Optional[float] = None
+                                end_sec = 0.0
+                                if is_playing is not None and eff_title:
+                                    try:
+                                        tl = session.get_timeline_properties()
+                                        if tl is not None:
+                                            pos_td = getattr(tl, "position", None)
+                                            end_td = getattr(tl, "end_time", None)
+                                            upd_dt = getattr(tl, "last_updated_time", None)
+                                            pos_sec = pos_td.total_seconds() if pos_td is not None else 0.0
+                                            end_sec = end_td.total_seconds() if end_td is not None else 0.0
+                                            live_pos = compute_smtc_live_position(
+                                                position_sec=pos_sec,
+                                                end_sec=end_sec,
+                                                last_updated_utc=upd_dt,
+                                                is_playing=is_playing,
+                                                now_utc=now_utc,
+                                            )
+                                    except Exception:
+                                        pass
+
+                                if eff_title:
+                                    live_snapshot[app_id] = SmtcSessionInfo(
+                                        app_id=app_id,
+                                        title=eff_title,
+                                        artist=eff_artist,
+                                        album=album,
+                                        is_playing=is_playing,
+                                        live_pos_sec=live_pos,
+                                        end_sec=end_sec,
+                                        pos_mono_ts=now_mono if live_pos is not None else 0.0,
+                                    )
+                                    if app_id not in logged_apps:
+                                        logged_apps.add(app_id)
+                                        logger.info(
+                                            "SMTC detected session [%s]: '%s' — '%s' (playing=%s)",
+                                            app_id,
+                                            eff_title,
+                                            eff_artist,
+                                            is_playing,
+                                        )
+
+                                # 1. Detect track changes BEFORE play/pause changes so track skips
+                                #    don't emit a misleading pause on the new track title first.
+                                track_changed = False
+                                if title:
+                                    key = (title, artist)
+                                    if prev_key is not None and not is_same_smtc_track(
+                                        title, artist, prev_key[0], prev_key[1]
+                                    ):
+                                        track_changed = True
+                                        session_timeline.pop(app_id, None)
+                                        logger.info(
+                                            "SMTC track change [%s]: '%s' (%s) -> '%s' (%s) [playing=%s]",
+                                            app_id,
+                                            prev_key[0],
+                                            prev_key[1],
+                                            title,
+                                            artist,
+                                            is_playing is not False,
+                                        )
+                                        self.media_track_changed.emit(
+                                            title,
+                                            artist,
+                                            prev_key[0],
+                                            prev_key[1],
+                                            is_playing is not False,
+                                            app_id,
+                                        )
+                                        session_track[app_id] = key
+                                    elif prev_key is None or artist or not prev_key[1]:
+                                        session_track[app_id] = key
+
+                                # 2. Detect play / pause transitions (only when we have a known title)
+                                prev_playing = session_playing.get(app_id)
+                                if is_playing is not None and eff_title:
+                                    if not track_changed and prev_playing is not None and is_playing != prev_playing:
+                                        logger.info(
+                                            "SMTC playback [%s]: %s — '%s' (%s)",
+                                            app_id,
+                                            "PLAYING" if is_playing else "PAUSED",
+                                            eff_title,
+                                            eff_artist,
+                                        )
+                                        self.playback_playing_changed.emit(
+                                            is_playing, eff_title, eff_artist, app_id
+                                        )
+                                    session_playing[app_id] = is_playing
+
+                                # 3. Detect forward/rewind seeks from timeline position
+                                if not track_changed and is_playing is not None and live_pos is not None and eff_title:
+                                    prev_tl = session_timeline.get(app_id)
+                                    if prev_tl is not None:
+                                        prev_pos, prev_mono, prev_tl_playing = prev_tl
+                                        delta = detect_smtc_seek_delta(
+                                            prev_pos=prev_pos,
+                                            curr_pos=live_pos,
+                                            dt_sec=now_mono - prev_mono,
+                                            prev_playing=prev_tl_playing,
+                                            curr_playing=is_playing,
+                                        )
+                                        if delta is not None:
+                                            self.media_seeked.emit(
+                                                delta, live_pos, eff_title, eff_artist, app_id
+                                            )
+                                    session_timeline[app_id] = (live_pos, now_mono, is_playing)
+                            except Exception as exc:
+                                logger.debug("SMTC session poll error: %s", exc)
+                                continue
+
+                        with self._snapshot_lock:
+                            self._sessions_snapshot = live_snapshot
+
+                        # Detach event hooks for sessions that vanished immediately,
+                        # but keep session_track for grace period so Chromium track switches never drop prev_key!
+                        for stale_id in list(session_event_hooks.keys()):
+                            if stale_id not in active_ids:
+                                _detach_session_hooks(stale_id)
+
+                        for stale_id in list(session_last_seen.keys()):
+                            if stale_id not in active_ids:
+                                session_timeline.pop(stale_id, None)
+                                if now_mono - session_last_seen[stale_id] >= SESSION_STALE_GRACE_SEC:
+                                    session_last_seen.pop(stale_id, None)
+                                    session_playing.pop(stale_id, None)
+                                    session_track.pop(stale_id, None)
+                                    consecutive_prop_timeouts.pop(stale_id, None)
+                except Exception as exc:
+                    logger.warning("SMTC poll tick error: %s", exc)
+
+                if self._stop_event.is_set():
+                    break
+
+                # Event-driven wait: wakes in <20ms on play/pause/track-change events,
+                # while falling back to a 0.75s timeline poll while playing (1.5s when idle).
+                wait_sec = max(self._poll_interval, 0.75) if any_playing else 1.5
+                wake_event.clear()
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=wait_sec)
+                    # Tiny 40ms coalesce so back-to-back title+playback events read in one tick
+                    await asyncio.sleep(0.04)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._wake_loop_cb = None
+            _detach_all_hooks()

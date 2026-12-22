@@ -45,6 +45,7 @@ class UpdateInfo:
     has_update: bool
     release_url: str
     download_url: str = ""
+    exe_download_url: str = ""
     release_notes: str = ""
     published_at: str = ""
     error: str = ""
@@ -89,6 +90,7 @@ def parse_github_release_payload(
     # Use GitHub's zipball_url (source archive) for source-based installs; only pick an attached
     # .zip asset if it's explicitly a source package (skip compiled Windows/exe binary bundles).
     download_url = str(payload.get("zipball_url") or "").strip()
+    exe_download_url = ""
     assets = payload.get("assets")
     if isinstance(assets, list):
         for asset in assets:
@@ -96,9 +98,10 @@ def parse_github_release_payload(
                 continue
             name = str(asset.get("name") or "").lower()
             url = str(asset.get("browser_download_url") or "").strip()
+            if name.endswith(".zip") and any(k in name for k in ("win", "x64", "exe")) and url and not exe_download_url:
+                exe_download_url = url
             if name.endswith(".zip") and "source" in name and url:
                 download_url = url
-                break
         if not download_url:
             for asset in assets:
                 if not isinstance(asset, dict):
@@ -115,6 +118,7 @@ def parse_github_release_payload(
         has_update=is_newer_version(latest_ver, current_version),
         release_url=release_url,
         download_url=download_url,
+        exe_download_url=exe_download_url,
         release_notes=notes,
         published_at=published_at,
     )

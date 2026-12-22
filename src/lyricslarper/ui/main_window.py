@@ -82,6 +82,7 @@ from ..audio import (
     list_running_audio_processes,
 )
 from ..demo import build_demo_track
+from ..game_profiles import GameOverlayWatcher
 from ..history import HistoryEntry, HistoryStore
 from ..hotkey import GlobalHotkeyBridge
 from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
@@ -114,7 +115,7 @@ from ..recognizer import (
     shazam_retry_wait_remaining,
     should_skip_early_shazam_probe,
 )
-from ..settings import AppSettings, SettingsStore, clamp_rect_to_screens
+from ..settings import AppSettings, GameOverlayProfile, SettingsStore, clamp_rect_to_screens
 from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
 from ..theme import ThemeConfig, ThemeStore, build_dynamic_theme_qss, hex_to_rgb
 from .history_panel import HistoryPanel
@@ -914,6 +915,10 @@ class MainWindow(QWidget):
         self._clickthrough_hotkey_pretty = GlobalHotkeyBridge.human_readable(
             self._clickthrough_hotkey_str
         )
+        self._overlay_hotkey_str = (self._settings.overlay_hotkey or "").strip() or None
+        self._pause_hotkey_str = (self._settings.pause_hotkey or "").strip() or None
+        self._nudge_back_hotkey_str = (self._settings.nudge_back_hotkey or "").strip() or None
+        self._nudge_fwd_hotkey_str = (self._settings.nudge_fwd_hotkey or "").strip() or None
         self._capture_duration = max(4.0, min(12.0, float(eff_dur)))
 
         # Recognition & sync state
@@ -952,6 +957,8 @@ class MainWindow(QWidget):
         # Window chrome / mode state
         self._drag_offset: Optional[QPoint] = None
         self._overlay_mode = False
+        self._overlay_progress: float = 0.0
+        self._overlay_progress_px: int = -1
         self._ov_cur_px: int = 0
         self._ov_next_px: int = 0
         self._click_through = False
@@ -959,6 +966,10 @@ class MainWindow(QWidget):
         self._pre_overlay_size = (460, 600)
         self._pre_overlay_pos: Optional[QPoint] = None
         self._pre_overlay_pin = False
+        self._active_game_profile: Optional[GameOverlayProfile] = None
+        self._pre_game_overlay_mode: bool = False
+        self._pre_game_was_hidden: bool = False
+        self._pre_game_click_through: bool = False
         self._quitting = False
 
         # Dynamic ambient gradient state initialized from active theme preset
@@ -983,6 +994,7 @@ class MainWindow(QWidget):
         self._setup_tray()
         self._setup_hotkey()
         self._setup_media_observer()
+        self._setup_game_watcher()
         self._restore_persisted_state()
         self.apply_theme(self._theme_config, persist=False)
         self._refresh_history_panel()
@@ -1626,10 +1638,18 @@ class MainWindow(QWidget):
         self._hotkey_bridge = GlobalHotkeyBridge(
             hotkey=self._hotkey_str,
             clickthrough_hotkey=self._clickthrough_hotkey_str,
+            overlay_hotkey=self._overlay_hotkey_str,
+            pause_hotkey=self._pause_hotkey_str,
+            nudge_back_hotkey=self._nudge_back_hotkey_str,
+            nudge_fwd_hotkey=self._nudge_fwd_hotkey_str,
             parent=self,
         )
         self._hotkey_bridge.triggered.connect(self.trigger_identify)
         self._hotkey_bridge.clickthrough_toggled.connect(self.toggle_click_through)
+        self._hotkey_bridge.overlay_toggled.connect(self.toggle_overlay_mode)
+        self._hotkey_bridge.pause_toggled.connect(self.toggle_pause_sync)
+        self._hotkey_bridge.nudge_back_triggered.connect(lambda: self.nudge_sync(-0.5))
+        self._hotkey_bridge.nudge_fwd_triggered.connect(lambda: self.nudge_sync(0.5))
         self._hotkey_bridge.error_occurred.connect(
             lambda msg: self._set_status("Hotkey unavailable")
         )
@@ -1642,6 +1662,14 @@ class MainWindow(QWidget):
         self._media_observer.media_track_changed.connect(self._on_smtc_track_changed)
         self._media_observer.media_seeked.connect(self._on_smtc_seeked)
         self._media_observer.start()
+
+    def _setup_game_watcher(self) -> None:
+        self._game_watcher = GameOverlayWatcher(parent=self)
+        self._game_watcher.active_profile_changed.connect(self._on_active_game_profile_changed)
+        self._game_watcher.configure(
+            self._settings.auto_game_overlay,
+            self._settings.get_game_profiles(),
+        )
 
     def _restore_persisted_state(self) -> None:
         """Restore saved geometry (clamped to current screens), pin state, and audio source."""
@@ -1662,6 +1690,26 @@ class MainWindow(QWidget):
 
     def _save_window_geometry(self) -> None:
         if self._overlay_mode:
+            if self._active_game_profile is not None:
+                # Auto-save dragged overlay coordinates directly to the active game's profile
+                self._active_game_profile.overlay_x = self.x()
+                self._active_game_profile.overlay_y = self.y()
+                profiles = self._settings.get_game_profiles()
+                for p in profiles:
+                    if p.process_name.lower() == self._active_game_profile.process_name.lower():
+                        p.overlay_x = self.x()
+                        p.overlay_y = self.y()
+                        break
+                self._settings.set_game_profiles(profiles)
+                self._settings_store.save(self._settings)
+                if hasattr(self, "_settings_panel"):
+                    self._settings_panel.set_settings(self._settings)
+                if hasattr(self, "_game_watcher") and self._game_watcher is not None:
+                    self._game_watcher.configure(
+                        self._settings.auto_game_overlay,
+                        self._settings.get_game_profiles(),
+                    )
+                return
             self._settings.overlay_position = [self.x(), self.y()]
         elif not self.isMaximized():
             self._settings.normal_geometry = [self.x(), self.y(), self.width(), self.height()]
@@ -1711,6 +1759,15 @@ class MainWindow(QWidget):
         rad.setColorAt(0.0, glow)
         rad.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.fillPath(path, QBrush(rad))
+
+        # Slim 2.5px song progress bar along the bottom edge of Compact Overlay Mode
+        if self._overlay_mode and not is_max and self._overlay_progress > 0.002:
+            bar_h = 2.5
+            bar_y = float(self.height()) - bar_h
+            ar, ag, ab = hex_to_rgb(self._theme_config.accent_color)
+            painter.fillRect(QRectF(0.0, bar_y, float(self.width()), bar_h), QColor(255, 255, 255, 22))
+            fill_w = max(4.0, float(self.width()) * min(1.0, max(0.0, self._overlay_progress)))
+            painter.fillRect(QRectF(0.0, bar_y, fill_w, bar_h), QColor(ar, ag, ab, 215))
 
         # Crisp translucent rim border (omit when maximized so edges sit flush)
         if not is_max:
@@ -2077,8 +2134,9 @@ class MainWindow(QWidget):
                 )
             QTimer.singleShot(50, self._refresh_overlay_repaint)
         else:
-            self._settings.overlay_position = [self.x(), self.y()]
-            self._settings_store.save(self._settings)
+            if self._active_game_profile is None:
+                self._settings.overlay_position = [self.x(), self.y()]
+                self._settings_store.save(self._settings)
             if self._click_through:
                 self.set_click_through(False)
             self._overlay_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -2097,6 +2155,60 @@ class MainWindow(QWidget):
 
         self._update_overlay_hover_controls(hovered=self.underMouse())
         self.update()
+
+    def toggle_overlay_mode(self) -> None:
+        """Toggle Compact 2-line Overlay Mode on/off (optional global hotkey)."""
+        self.set_overlay_mode(not self._overlay_mode)
+
+    def _on_active_game_profile_changed(self, profile: Optional[GameOverlayProfile]) -> None:
+        """Auto-activate/reposition Compact Overlay when a profiled game gains or loses focus."""
+        if self._quitting or self._demo_mode:
+            return
+        if profile is not None:
+            if self._active_game_profile is None:
+                self._pre_game_overlay_mode = self._overlay_mode
+                self._pre_game_was_hidden = (not self.isVisible()) or self.isMinimized()
+                self._pre_game_click_through = self._click_through
+
+            self._active_game_profile = profile
+            if not self.isVisible() or self.isMinimized():
+                # Reveal without stealing focus from fullscreen/borderless game
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.showNormal()
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+
+            if not self._overlay_mode:
+                self.set_overlay_mode(True)
+
+            screens = [
+                (g.x(), g.y(), g.width(), g.height())
+                for s in QApplication.screens()
+                for g in [s.availableGeometry()]
+            ]
+            gx, gy, _, _ = clamp_rect_to_screens(
+                profile.overlay_x, profile.overlay_y, 520, 128, screens
+            )
+            self.move(gx, gy)
+            self.set_click_through(profile.click_through)
+            logger.info(
+                "Game profile active: %s (%s) -> overlay (%d, %d) ghost=%s",
+                profile.label,
+                profile.process_name,
+                gx,
+                gy,
+                profile.click_through,
+            )
+            self._set_status(f"Game profile: {profile.label}")
+        elif self._active_game_profile is not None:
+            prev_label = self._active_game_profile.label
+            if self._click_through != self._pre_game_click_through:
+                self.set_click_through(self._pre_game_click_through)
+            if not self._pre_game_overlay_mode and self._overlay_mode:
+                self.set_overlay_mode(False)
+            self._active_game_profile = None
+            if self._pre_game_was_hidden:
+                self.hide()
+            logger.info("Game profile deactivated: %s", prev_label)
 
     def toggle_click_through(self) -> None:
         """Toggle Click-Through mode on/off (bound to global hotkey)."""
@@ -2233,19 +2345,30 @@ class MainWindow(QWidget):
         self._tray_autospot_act.blockSignals(False)
         if hasattr(self, "_media_observer") and self._media_observer is not None:
             self._media_observer.set_enabled(self._settings.auto_media_sync)
+        if hasattr(self, "_game_watcher") and self._game_watcher is not None:
+            self._game_watcher.configure(
+                self._settings.auto_game_overlay,
+                self._settings.get_game_profiles(),
+            )
         if not self._settings.auto_media_sync and not self._settings.auto_spot:
             self._smtc_skip_timer.stop()
             self._pending_skip_track = None
             self._pending_skip_app_id = None
             self._pending_skip_waiting_play = False
 
-    def rebind_hotkeys(self, identify_hotkey: str, clickthrough_hotkey: str) -> None:
+    def rebind_hotkeys(self, hotkeys: dict[str, str]) -> None:
+        identify_hotkey = (hotkeys.get("identify") or "").strip() or self._hotkey_str
+        clickthrough_hotkey = (hotkeys.get("clickthrough") or "").strip()
         self._hotkey_str = identify_hotkey
         self._hotkey_pretty = GlobalHotkeyBridge.human_readable(identify_hotkey)
-        self._clickthrough_hotkey_str = (clickthrough_hotkey or "").strip() or None
+        self._clickthrough_hotkey_str = clickthrough_hotkey or None
         self._clickthrough_hotkey_pretty = GlobalHotkeyBridge.human_readable(
             self._clickthrough_hotkey_str
         )
+        self._overlay_hotkey_str = (hotkeys.get("overlay") or "").strip() or None
+        self._pause_hotkey_str = (hotkeys.get("pause") or "").strip() or None
+        self._nudge_back_hotkey_str = (hotkeys.get("nudge_back") or "").strip() or None
+        self._nudge_fwd_hotkey_str = (hotkeys.get("nudge_fwd") or "").strip() or None
 
         self._identify_btn.setToolTip(f"Identify playing audio ({self._hotkey_pretty})")
         if self._current_track is None:
@@ -2319,6 +2442,8 @@ class MainWindow(QWidget):
         self._smtc_skip_timer.stop()
         if hasattr(self, "_media_observer") and self._media_observer is not None:
             self._media_observer.stop()
+        if hasattr(self, "_game_watcher") and self._game_watcher is not None:
+            self._game_watcher.stop()
         if self._hotkey_bridge is not None:
             self._hotkey_bridge.stop()
         if self._worker is not None and self._worker.isRunning():
@@ -3155,7 +3280,7 @@ class MainWindow(QWidget):
         self._pending_skip_waiting_play = False
         self._set_status("Track skipped → loading new song...")
         logger.info(
-            "SMTC track skipped [%s]: '%s' (%s) -> '%s' (%s) (auto-resolving in 0.9s)",
+            "SMTC track skipped [%s]: '%s' (%s) -> '%s' (%s) (auto-resolving in 0.55s)",
             app_id,
             prev_title,
             prev_artist,
@@ -3163,7 +3288,7 @@ class MainWindow(QWidget):
             new_artist,
         )
         # Debounce rapid consecutive skips (A -> B -> C) & let the player update its timeline
-        self._smtc_skip_timer.start(900)
+        self._smtc_skip_timer.start(550)
 
     def _execute_smtc_skip_identify(self) -> None:
         if self._demo_mode or self._quitting:
@@ -3424,6 +3549,22 @@ class MainWindow(QWidget):
 
         self._timer_label.setText(format_timestamp(current_time))
         self._lyrics_widget.update_time(current_time)
+
+        # Update slim bottom progress bar in Compact Overlay Mode (only repaint on >=1px change)
+        total_dur = self._current_track.duration_sec
+        if not total_dur:
+            last_ln = self._lyrics_widget.get_last_line_time()
+            if last_ln and last_ln > 1.0:
+                total_dur = last_ln + 8.0
+        if total_dur and total_dur > 0.0:
+            self._overlay_progress = min(1.0, max(0.0, current_time / float(total_dur)))
+        else:
+            self._overlay_progress = 0.0
+        if self._overlay_mode:
+            px = int(round(self._overlay_progress * self.width()))
+            if px != self._overlay_progress_px:
+                self._overlay_progress_px = px
+                self.update()
 
     def nudge_sync(self, delta_sec: float) -> None:
         if self._current_track is None:

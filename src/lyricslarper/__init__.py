@@ -1,7 +1,7 @@
 """LyricsLarper — Live desktop audio recognition & real-time synced lyrics."""
 
 APP_NAME = "LyricsLarper"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 APP_USER_AGENT = f"{APP_NAME}/{APP_VERSION}"
 GITHUB_REPO = "Leoriodo/LyricsLarper"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"

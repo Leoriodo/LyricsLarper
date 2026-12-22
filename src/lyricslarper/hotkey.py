@@ -17,17 +17,29 @@ class GlobalHotkeyBridge(QObject):
 
     triggered = Signal()
     clickthrough_toggled = Signal()
+    overlay_toggled = Signal()
+    pause_toggled = Signal()
+    nudge_back_triggered = Signal()
+    nudge_fwd_triggered = Signal()
     error_occurred = Signal(str)
 
     def __init__(
         self,
         hotkey: str = DEFAULT_HOTKEY,
         clickthrough_hotkey: Optional[str] = DEFAULT_CLICKTHROUGH_HOTKEY,
+        overlay_hotkey: Optional[str] = None,
+        pause_hotkey: Optional[str] = None,
+        nudge_back_hotkey: Optional[str] = None,
+        nudge_fwd_hotkey: Optional[str] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
-        self._hotkey = hotkey
+        self._hotkey = (hotkey or "").strip()
         self._clickthrough_hotkey = (clickthrough_hotkey or "").strip() or None
+        self._overlay_hotkey = (overlay_hotkey or "").strip() or None
+        self._pause_hotkey = (pause_hotkey or "").strip() or None
+        self._nudge_back_hotkey = (nudge_back_hotkey or "").strip() or None
+        self._nudge_fwd_hotkey = (nudge_fwd_hotkey or "").strip() or None
         self._listener = None
 
     @property
@@ -45,15 +57,24 @@ class GlobalHotkeyBridge(QObject):
             from pynput import keyboard
 
             hotkeys_map: dict[str, Callable[[], None]] = {}
+            seen_lower: set[str] = set()
 
-            if self._hotkey:
-                hotkeys_map[self._hotkey] = self.triggered.emit
-
-            if (
-                self._clickthrough_hotkey
-                and self._clickthrough_hotkey.lower() != (self._hotkey or "").lower()
-            ):
-                hotkeys_map[self._clickthrough_hotkey] = self.clickthrough_toggled.emit
+            candidates = [
+                (self._hotkey, self.triggered.emit),
+                (self._clickthrough_hotkey, self.clickthrough_toggled.emit),
+                (self._overlay_hotkey, self.overlay_toggled.emit),
+                (self._pause_hotkey, self.pause_toggled.emit),
+                (self._nudge_back_hotkey, self.nudge_back_triggered.emit),
+                (self._nudge_fwd_hotkey, self.nudge_fwd_triggered.emit),
+            ]
+            for combo, callback in candidates:
+                if not combo:
+                    continue
+                low = combo.lower()
+                if low in seen_lower:
+                    continue
+                seen_lower.add(low)
+                hotkeys_map[combo] = callback
 
             if not hotkeys_map:
                 return False
@@ -64,10 +85,7 @@ class GlobalHotkeyBridge(QObject):
             logger.info("Registered global hotkeys: %s", ", ".join(hotkeys_map.keys()))
             return True
         except Exception as exc:
-            msg = (
-                f"Failed to register global hotkeys "
-                f"('{self._hotkey}', '{self._clickthrough_hotkey}'): {exc}"
-            )
+            msg = f"Failed to register global hotkeys: {exc}"
             logger.warning(msg)
             self.error_occurred.emit(msg)
             self._listener = None
