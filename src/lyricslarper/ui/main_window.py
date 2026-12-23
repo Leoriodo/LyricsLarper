@@ -1113,6 +1113,10 @@ class MainWindow(QWidget):
         self._theme_save_timer.setSingleShot(True)
         self._theme_save_timer.setInterval(300)
         self._theme_save_timer.timeout.connect(self._flush_theme_save)
+        self._resize_scale_timer = QTimer(self)
+        self._resize_scale_timer.setSingleShot(True)
+        self._resize_scale_timer.setInterval(180)
+        self._resize_scale_timer.timeout.connect(self._apply_responsive_layout)
         self._click_through = False
         self._always_on_top = False
         self._pre_overlay_size = (460, 600)
@@ -2044,15 +2048,17 @@ class MainWindow(QWidget):
         super().showEvent(event)
         self._sync_win32_styles()
         self._update_maximized_margins()
-        self._update_responsive_layout()
+        self._apply_responsive_layout()
         self._update_sync_timer_interval()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._update_responsive_layout()
+        # Never re-parse QSS or restyle widgets mid-drag; wait until resizing settles
+        if hasattr(self, "_resize_scale_timer"):
+            self._resize_scale_timer.start()
 
-    def _update_responsive_layout(self) -> None:
-        """Scale fonts/controls proportionally and center wide/fullscreen views cleanly."""
+    def _apply_responsive_layout(self) -> None:
+        """Scale fonts/controls proportionally and center wide/fullscreen views after resize settles."""
         if not hasattr(self, "_full_body_layout"):
             return
         new_scale = 1.0 if self._overlay_mode else compute_ui_scale(self.width(), self.height())
@@ -2088,6 +2094,9 @@ class MainWindow(QWidget):
                 self._max_btn.set_icon_name("restore" if self.isMaximized() else "maximize")
             self._update_maximized_margins()
             self._update_sync_timer_interval()
+            if hasattr(self, "_resize_scale_timer"):
+                self._resize_scale_timer.stop()
+                QTimer.singleShot(0, self._apply_responsive_layout)
             self.update()
         elif event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
             self._clear_all_stale_hovers()
@@ -2760,6 +2769,7 @@ class MainWindow(QWidget):
             app.quit()
 
     def _shutdown_resources(self) -> None:
+        self._resize_scale_timer.stop()
         if self._theme_save_timer.isActive():
             self._theme_save_timer.stop()
             self._flush_theme_save()
