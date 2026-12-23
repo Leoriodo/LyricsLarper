@@ -1103,6 +1103,13 @@ class MainWindow(QWidget):
         self._overlay_mode = False
         self._overlay_progress: float = 0.0
         self._overlay_progress_px: int = -1
+        self._last_timer_text: str = ""
+        self._last_applied_qss: str = ""
+        self._last_lyric_style_key: Optional[tuple] = None
+        self._theme_save_timer = QTimer(self)
+        self._theme_save_timer.setSingleShot(True)
+        self._theme_save_timer.setInterval(300)
+        self._theme_save_timer.timeout.connect(self._flush_theme_save)
         self._click_through = False
         self._always_on_top = False
         self._pre_overlay_size = (460, 600)
@@ -1736,6 +1743,12 @@ class MainWindow(QWidget):
         self._tray_overlay_act.toggled.connect(self.set_overlay_mode)
         self._tray_menu.addAction(self._tray_overlay_act)
 
+        self._tray_transparent_act = QAction("Lyrics-Only Mode (No Background)", self)
+        self._tray_transparent_act.setCheckable(True)
+        self._tray_transparent_act.setChecked(self._theme_config.lyrics_only_transparent)
+        self._tray_transparent_act.toggled.connect(self.set_lyrics_only_transparent)
+        self._tray_menu.addAction(self._tray_transparent_act)
+
         self._tray_pin_act = QAction("Always on Top", self)
         self._tray_pin_act.setCheckable(True)
         self._tray_pin_act.toggled.connect(self.set_always_on_top)
@@ -2002,16 +2015,33 @@ class MainWindow(QWidget):
         super().showEvent(event)
         self._sync_win32_styles()
         self._update_maximized_margins()
+        self._update_sync_timer_interval()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._update_sync_timer_interval()
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() == QEvent.Type.WindowStateChange:
             if hasattr(self, "_max_btn"):
                 self._max_btn.set_icon_name("restore" if self.isMaximized() else "maximize")
             self._update_maximized_margins()
+            self._update_sync_timer_interval()
             self.update()
         elif event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
             self._clear_all_stale_hovers()
         super().changeEvent(event)
+
+    def _update_sync_timer_interval(self) -> None:
+        """Throttle lyric sync ticks to 1Hz while hidden/minimized to tray; snap to 40ms when visible."""
+        if not hasattr(self, "_sync_timer"):
+            return
+        visible_active = self.isVisible() and not self.isMinimized()
+        target_ms = 40 if visible_active else 1000
+        if self._sync_timer.interval() != target_ms:
+            self._sync_timer.setInterval(target_ms)
+            if visible_active and self._sync_timer.isActive() and not self._is_paused:
+                self._on_sync_tick()
 
     def enterEvent(self, event) -> None:
         self._update_transparent_chrome(hovered=True)
@@ -2380,6 +2410,7 @@ class MainWindow(QWidget):
             if not self._pre_overlay_pin and self._always_on_top:
                 self.set_always_on_top(False, persist=False)
             self._sync_win32_styles()
+            self._last_timer_text = ""
             self._lyrics_widget.force_recenter()
 
         self._update_transparent_chrome(hovered=self.underMouse())
@@ -2666,6 +2697,9 @@ class MainWindow(QWidget):
             app.quit()
 
     def _shutdown_resources(self) -> None:
+        if self._theme_save_timer.isActive():
+            self._theme_save_timer.stop()
+            self._flush_theme_save()
         self._save_window_geometry()
         self._sync_timer.stop()
         self._color_anim_timer.stop()
@@ -2914,26 +2948,58 @@ class MainWindow(QWidget):
         self._history_panel.set_entries([])
         self._set_status("Song history cleared")
 
+    def _flush_theme_save(self) -> None:
+        self._theme_store.save(self._theme_config)
+
+    def set_lyrics_only_transparent(self, enabled: bool) -> None:
+        """Quick toggle for Lyrics-Only Transparent Mode (used by System Tray menu)."""
+        flag = bool(enabled)
+        if flag == self._theme_config.lyrics_only_transparent:
+            return
+        updated = ThemeConfig.from_dict(self._theme_config.to_dict())
+        updated.lyrics_only_transparent = flag
+        self.apply_theme(updated, persist=True)
+        self._set_status("Lyrics-Only Mode ON" if flag else "Lyrics-Only Mode OFF")
+
     def apply_theme(self, config: ThemeConfig, persist: bool = True) -> None:
-        """Apply theme preset, accent color, opacity, cover tint, and lyric font size live."""
+        """Apply theme preset, accent color, opacity, cover tint, and lyric styling live."""
         cfg = config.normalized()
         self._theme_config = cfg
         if persist:
-            self._theme_store.save(cfg)
+            self._theme_save_timer.start()
 
-        self.setStyleSheet(self._base_qss + "\n" + build_dynamic_theme_qss(cfg))
+        full_qss = self._base_qss + "\n" + build_dynamic_theme_qss(cfg)
+        if full_qss != self._last_applied_qss:
+            self._last_applied_qss = full_qss
+            self.setStyleSheet(full_qss)
+
         self._pulse.set_accent_color(cfg.accent_color)
         self._ov_pulse.set_accent_color(cfg.accent_color)
         for btn in self._icon_buttons:
             btn.set_accent_color(cfg.accent_color)
-        self._lyrics_widget.set_theme_style(
+
+        lyric_style_key = (
             cfg.accent_color,
             cfg.lyric_font_size,
-            font_family=cfg.lyric_font_family,
-            text_color_hex=cfg.lyric_text_color,
-            transparent_mode=cfg.lyrics_only_transparent,
+            cfg.lyric_font_family,
+            cfg.lyric_text_color,
+            cfg.lyrics_only_transparent,
         )
+        if lyric_style_key != self._last_lyric_style_key:
+            self._last_lyric_style_key = lyric_style_key
+            self._lyrics_widget.set_theme_style(
+                cfg.accent_color,
+                cfg.lyric_font_size,
+                font_family=cfg.lyric_font_family,
+                text_color_hex=cfg.lyric_text_color,
+                transparent_mode=cfg.lyrics_only_transparent,
+            )
+
         self._theme_panel.set_config(cfg)
+        if hasattr(self, "_tray_transparent_act"):
+            self._tray_transparent_act.blockSignals(True)
+            self._tray_transparent_act.setChecked(cfg.lyrics_only_transparent)
+            self._tray_transparent_act.blockSignals(False)
         if hasattr(self, "_toast_banner") and self._toast_banner is not None:
             self._toast_banner.set_theme(cfg.accent_color, cfg.preset_obj.base_rgb)
 
@@ -3791,7 +3857,11 @@ class MainWindow(QWidget):
                     QTimer.singleShot(1200, self.trigger_identify)
                 return
 
-        self._timer_label.setText(format_timestamp(current_time))
+        if not self._overlay_mode:
+            ts = format_timestamp(current_time)
+            if ts != self._last_timer_text:
+                self._last_timer_text = ts
+                self._timer_label.setText(ts)
         self._lyrics_widget.update_time(current_time)
 
         # Belt-and-suspenders: keep Overlay canvas locked to active lyrics even if a signal was missed
@@ -3800,23 +3870,26 @@ class MainWindow(QWidget):
             cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
             overlay_text_changed = self._overlay_canvas.set_lines(cur_line, nxt_line)
 
-        # Update slim bottom progress bar in Compact Overlay Mode (only repaint on >=1px change)
-        total_dur = self._current_track.duration_sec
-        if not total_dur:
-            last_ln = self._lyrics_widget.get_last_line_time()
-            if last_ln and last_ln > 1.0:
-                total_dur = last_ln + 8.0
-        if total_dur and total_dur > 0.0:
-            self._overlay_progress = min(1.0, max(0.0, current_time / float(total_dur)))
-        else:
-            self._overlay_progress = 0.0
+        # Update slim bottom progress bar in Compact Overlay Mode (skip repaints when hidden)
         if self._overlay_mode:
+            total_dur = self._current_track.duration_sec
+            if not total_dur:
+                last_ln = self._lyrics_widget.get_last_line_time()
+                if last_ln and last_ln > 1.0:
+                    total_dur = last_ln + 8.0
+            if total_dur and total_dur > 0.0:
+                self._overlay_progress = min(1.0, max(0.0, current_time / float(total_dur)))
+            else:
+                self._overlay_progress = 0.0
             px = int(round(self._overlay_progress * self.width()))
+            progress_bar_visible = (not self._is_transparent_lyrics_active()) or (
+                (self._window_hovered or self._is_popup_menu_open()) and not self._click_through
+            )
             if overlay_text_changed:
                 self._overlay_progress_px = px
                 if self.isVisible():
                     self.repaint()
-            elif px != self._overlay_progress_px:
+            elif progress_bar_visible and px != self._overlay_progress_px:
                 self._overlay_progress_px = px
                 self.update()
 

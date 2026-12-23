@@ -9,11 +9,12 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QPropertyAnimation,
+    QRect,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPixmap
+from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -100,11 +101,23 @@ class LyricLineLabel(QLabel):
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
     ) -> None:
+        new_size = max(15, min(26, int(active_font_size)))
+        new_family = normalize_font_family(font_family)
+        new_color = normalize_hex_color(text_color_hex, "#FFFFFF")
+        new_trans = bool(transparent_mode)
+        if (
+            accent_hex == self._accent_hex
+            and new_size == self._active_font_size
+            and new_family == self._font_family
+            and new_color == self._text_color_hex
+            and new_trans == self._transparent_mode
+        ):
+            return
         self._accent_hex = accent_hex
-        self._active_font_size = max(15, min(26, int(active_font_size)))
-        self._font_family = normalize_font_family(font_family)
-        self._text_color_hex = normalize_hex_color(text_color_hex, "#FFFFFF")
-        self._transparent_mode = bool(transparent_mode)
+        self._active_font_size = new_size
+        self._font_family = new_family
+        self._text_color_hex = new_color
+        self._transparent_mode = new_trans
         self._apply_style()
 
     def set_visual_state(self, state: str) -> None:
@@ -116,7 +129,6 @@ class LyricLineLabel(QLabel):
     def _apply_style(self) -> None:
         r, g, b = hex_to_rgb(self._accent_hex)
         tr, tg, tb = hex_to_rgb(self._text_color_hex)
-        shadow_rgb = _shadow_rgb_for_text(tr, tg, tb)
         hover_bg = "rgba(255, 255, 255, 0.08)" if self._hovered else "transparent"
         active_px = self._active_font_size
         next_px = max(12, active_px - 4)
@@ -125,9 +137,6 @@ class LyricLineLabel(QLabel):
 
         if self._state == "active":
             active_bg = hover_bg if self._transparent_mode else f"rgba({r}, {g}, {b}, 0.14)"
-            _apply_text_shadow(
-                self, self._transparent_mode, blur=12.0, alpha=245, shadow_rgb=shadow_rgb
-            )
             self.setStyleSheet(
                 f"""
                 QLabel {{
@@ -144,9 +153,6 @@ class LyricLineLabel(QLabel):
             )
         elif self._state == "next":
             next_alpha = 0.86 if self._transparent_mode else 0.70
-            _apply_text_shadow(
-                self, self._transparent_mode, blur=9.0, alpha=225, shadow_rgb=shadow_rgb
-            )
             self.setStyleSheet(
                 f"""
                 QLabel {{
@@ -162,9 +168,6 @@ class LyricLineLabel(QLabel):
             )
         elif self._state == "past":
             past_alpha = 0.46 if self._transparent_mode else 0.34
-            _apply_text_shadow(
-                self, self._transparent_mode, blur=7.0, alpha=190, shadow_rgb=shadow_rgb
-            )
             self.setStyleSheet(
                 f"""
                 QLabel {{
@@ -180,9 +183,6 @@ class LyricLineLabel(QLabel):
             )
         else:  # upcoming
             up_alpha = 0.68 if self._transparent_mode else 0.54
-            _apply_text_shadow(
-                self, self._transparent_mode, blur=8.0, alpha=205, shadow_rgb=shadow_rgb
-            )
             self.setStyleSheet(
                 f"""
                 QLabel {{
@@ -196,6 +196,55 @@ class LyricLineLabel(QLabel):
                 }}
                 """
             )
+
+    def paintEvent(self, event) -> None:
+        if not self._transparent_mode:
+            super().paintEvent(event)
+            return
+
+        # Zero-allocation QPainter contrasting text shadow/outline (avoids 100+ offscreen blur buffers)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        if self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 20))
+            radius = 14 if self._state == "active" else 12
+            painter.drawRoundedRect(self.rect(), radius, radius)
+
+        pad_x = 18 if self._state == "active" else 16
+        pad_y = 10 if self._state == "active" else (7 if self._state == "next" else 6)
+        text_rect = QRect(
+            pad_x,
+            pad_y,
+            max(10, self.width() - 2 * pad_x),
+            max(10, self.height() - 2 * pad_y),
+        )
+        flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+
+        tr, tg, tb = hex_to_rgb(self._text_color_hex)
+        sr, sg, sb = _shadow_rgb_for_text(tr, tg, tb)
+        if self._state == "active":
+            fg_alpha, sh_alpha = 255, 225
+            offsets = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2))
+        elif self._state == "next":
+            fg_alpha, sh_alpha = 220, 195
+            offsets = ((-1, 0), (1, 0), (0, 1), (0, 2))
+        elif self._state == "past":
+            fg_alpha, sh_alpha = 118, 130
+            offsets = ((0, 1), (0, 2))
+        else:
+            fg_alpha, sh_alpha = 174, 165
+            offsets = ((-1, 0), (1, 0), (0, 1), (0, 2))
+
+        text = self.text()
+        painter.setPen(QColor(sr, sg, sb, sh_alpha))
+        for dx, dy in offsets:
+            painter.drawText(text_rect.translated(dx, dy), flags, text)
+
+        painter.setPen(QColor(tr, tg, tb, fg_alpha))
+        painter.drawText(text_rect, flags, text)
 
     def enterEvent(self, event: QEvent) -> None:
         self._hovered = True

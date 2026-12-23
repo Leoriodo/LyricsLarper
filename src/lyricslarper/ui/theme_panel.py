@@ -82,6 +82,7 @@ class ThemePanel(QWidget):
         self._preset_buttons: dict[str, QPushButton] = {}
         self._swatch_buttons: dict[str, QPushButton] = {}
         self._lyric_color_buttons: dict[str, QPushButton] = {}
+        self._fonts_populated: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
@@ -257,7 +258,7 @@ class ThemePanel(QWidget):
         self._font_combo.setObjectName("SettingsCombo")
         self._font_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._font_combo.installEventFilter(self._no_wheel_filter)
-        self._populate_font_combo()
+        self._font_combo.addItem("Default (Segoe UI)", "")
         self._font_combo.currentIndexChanged.connect(self._on_font_family_changed)
         layout.addWidget(self._font_combo)
 
@@ -380,6 +381,25 @@ class ThemePanel(QWidget):
         self._font_slider.blockSignals(False)
         self._font_value_lbl.setText(f"{self._config.lyric_font_size}px")
         self._update_font_preview()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._ensure_fonts_populated()
+
+    def _ensure_fonts_populated(self) -> None:
+        """Lazy-enumerate system fonts only when the Theme panel is first opened."""
+        if self._fonts_populated:
+            return
+        self._fonts_populated = True
+        self._font_combo.blockSignals(True)
+        self._populate_font_combo()
+        target_family = self._config.lyric_font_family
+        idx = self._find_font_index(target_family)
+        if idx < 0 and target_family:
+            self._font_combo.addItem(target_family, target_family)
+            idx = self._font_combo.count() - 1
+        self._font_combo.setCurrentIndex(max(0, idx))
+        self._font_combo.blockSignals(False)
 
     def _populate_font_combo(self) -> None:
         self._font_combo.clear()
