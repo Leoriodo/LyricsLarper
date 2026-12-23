@@ -1862,24 +1862,7 @@ class MainWindow(QWidget):
     def _save_window_geometry(self) -> None:
         if self._overlay_mode:
             if self._active_game_profile is not None:
-                # Auto-save dragged overlay coordinates directly to the active game's profile
-                self._active_game_profile.overlay_x = self.x()
-                self._active_game_profile.overlay_y = self.y()
-                profiles = self._settings.get_game_profiles()
-                for p in profiles:
-                    if p.process_name.lower() == self._active_game_profile.process_name.lower():
-                        p.overlay_x = self.x()
-                        p.overlay_y = self.y()
-                        break
-                self._settings.set_game_profiles(profiles)
-                self._settings_store.save(self._settings)
-                if hasattr(self, "_settings_panel"):
-                    self._settings_panel.set_settings(self._settings)
-                if hasattr(self, "_game_watcher") and self._game_watcher is not None:
-                    self._game_watcher.configure(
-                        self._settings.auto_game_overlay,
-                        self._settings.get_game_profiles(),
-                    )
+                self._save_active_game_profile_position()
                 return
             self._settings.overlay_position = [self.x(), self.y()]
         elif not self.isMaximized():
@@ -2455,7 +2438,9 @@ class MainWindow(QWidget):
                 self._overlay_canvas.set_base_font_size(self._theme_config.lyric_font_size)
             QTimer.singleShot(50, self._refresh_overlay_repaint)
         else:
-            if self._active_game_profile is None:
+            if self._active_game_profile is not None:
+                self._save_active_game_profile_position()
+            else:
                 self._settings.overlay_position = [self.x(), self.y()]
                 self._settings_store.save(self._settings)
             if self._click_through:
@@ -2482,11 +2467,46 @@ class MainWindow(QWidget):
         """Toggle Compact 2-line Overlay Mode on/off (optional global hotkey)."""
         self.set_overlay_mode(not self._overlay_mode)
 
+    def _save_active_game_profile_position(self) -> None:
+        """Persist the overlay's current (x, y) into the currently focused game's profile."""
+        if not self._overlay_mode or self._active_game_profile is None:
+            return
+        x, y = int(self.x()), int(self.y())
+        if (
+            self._active_game_profile.overlay_x == x
+            and self._active_game_profile.overlay_y == y
+        ):
+            return
+        self._active_game_profile.overlay_x = x
+        self._active_game_profile.overlay_y = y
+        profiles = self._settings.get_game_profiles()
+        for p in profiles:
+            if p.process_name.lower() == self._active_game_profile.process_name.lower():
+                p.overlay_x = x
+                p.overlay_y = y
+                break
+        self._settings.set_game_profiles(profiles)
+        self._settings_store.save(self._settings)
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.set_settings(self._settings)
+        if hasattr(self, "_game_watcher") and self._game_watcher is not None:
+            self._game_watcher.configure(
+                self._settings.auto_game_overlay,
+                self._settings.get_game_profiles(),
+            )
+
     def _on_active_game_profile_changed(self, profile: Optional[GameOverlayProfile]) -> None:
         """Auto-activate/reposition Compact Overlay when a profiled game gains or loses focus."""
         if self._quitting or self._demo_mode:
             return
         if profile is not None:
+            if (
+                self._active_game_profile is not None
+                and self._active_game_profile.process_name.lower() != profile.process_name.lower()
+            ):
+                # Save where the user left the overlay in the previous game before switching
+                self._save_active_game_profile_position()
+
             if self._active_game_profile is None:
                 self._pre_game_overlay_mode = self._overlay_mode
                 self._pre_game_was_hidden = (not self.isVisible()) or self.isMinimized()
@@ -2514,7 +2534,7 @@ class MainWindow(QWidget):
             self.set_click_through(profile.click_through)
             QTimer.singleShot(60, self._refresh_overlay_repaint)
             logger.info(
-                "Game profile active: %s (%s) -> overlay (%d, %d) ghost=%s",
+                "Game profile active: %s (%s) -> overlay (%d, %d) click_through=%s",
                 profile.label,
                 profile.process_name,
                 gx,
@@ -2523,6 +2543,8 @@ class MainWindow(QWidget):
             )
             self._set_status(f"Game profile: {profile.label}")
         elif self._active_game_profile is not None:
+            # Always remember wherever the user left the overlay while this game was focused
+            self._save_active_game_profile_position()
             prev_label = self._active_game_profile.label
             if self._click_through != self._pre_game_click_through:
                 self.set_click_through(self._pre_game_click_through)

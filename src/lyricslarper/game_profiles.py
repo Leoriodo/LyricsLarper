@@ -89,6 +89,34 @@ def compute_overlay_preset_position(
     return mapping.get(key, (cx, top_y))
 
 
+_TASKBAR_TRAY_CLASSES = frozenset(
+    {
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "notifyiconoverflowwindow",
+        "toplevelwindowforoverflowxamlisland",
+    }
+)
+
+
+def is_foreground_taskbar_or_tray() -> bool:
+    """Return True if the active foreground window is the Windows taskbar or System Tray."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return False
+        buf = ctypes.create_unicode_buffer(128)
+        n = int(user32.GetClassNameW(wintypes.HWND(hwnd), buf, 128) or 0)
+        if n <= 0:
+            return False
+        return buf.value.strip().lower() in _TASKBAR_TRAY_CLASSES
+    except Exception:
+        return False
+
+
 def get_foreground_process_info(
     pid_cache: Optional[dict[int, str]] = None,
 ) -> tuple[int, Optional[str]]:
@@ -220,8 +248,11 @@ class GameOverlayWatcher(QObject):
         if not self._enabled or not self._profiles:
             return
         pid, proc_name = get_foreground_process_info(self._pid_cache)
-        # Keep the current game profile active while user interacts with/drags LyricsLarper itself
+        # Keep the current game profile active while user interacts with/drags LyricsLarper
+        # or clicks the Windows System Tray icon to unlock Click-Through.
         if pid == self._own_pid:
+            return
+        if self._active_key is not None and is_foreground_taskbar_or_tray():
             return
 
         matched = match_game_profile(proc_name, self._profiles)

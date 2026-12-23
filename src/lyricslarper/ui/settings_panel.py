@@ -390,7 +390,8 @@ class SettingsPanel(QWidget):
         gc = gp_card.body_layout
 
         gp_hint = QLabel(
-            "Tip: While a profiled game is running, turn Click-Through off and drag the overlay to auto-save its coordinates.",
+            "Whenever a profiled game is focused, the overlay automatically saves wherever you drag or leave it. "
+            "Click-Through lets your mouse clicks pass straight through the lyrics into the game (toggle with Ctrl+Alt+T or the tray icon).",
             gp_card,
         )
         gp_hint.setObjectName("SettingHintLabel")
@@ -436,12 +437,13 @@ class SettingsPanel(QWidget):
         self._gp_pos_combo.installEventFilter(self._no_wheel_filter)
         gp_add_row2.addWidget(self._gp_pos_combo, 1)
 
-        ghost_lbl = QLabel("Ghost", gp_card)
+        ghost_lbl = QLabel("Click-Through", gp_card)
         ghost_lbl.setObjectName("SettingSectionLabel")
+        ghost_lbl.setToolTip("Mouse clicks pass through the lyrics straight into your game")
         gp_add_row2.addWidget(ghost_lbl)
 
         self._gp_ghost_cb = ToggleSwitch(checked=True, accent_hex=self._accent_hex, parent=gp_card)
-        self._gp_ghost_cb.setToolTip("Auto-enable Click-Through Ghost Mode for this game")
+        self._gp_ghost_cb.setToolTip("Auto-enable Click-Through (clicks pass into game) when focused")
         gp_add_row2.addWidget(self._gp_ghost_cb)
 
         gp_add_btn = QPushButton("+ Add", gp_card)
@@ -951,22 +953,18 @@ class SettingsPanel(QWidget):
             meta.setTextFormat(Qt.TextFormat.RichText)
             row.addWidget(meta, 1)
 
+            ct_tag = QLabel("Click-Through", card)
+            ct_tag.setObjectName("SettingHintLabel")
+            ct_tag.setToolTip("Mouse clicks pass through the lyrics straight into your game")
+            row.addWidget(ct_tag)
+
             ghost_sw = ToggleSwitch(checked=prof.click_through, accent_hex=self._accent_hex, parent=card)
             ghost_sw.set_ui_scale(self._ui_scale)
-            ghost_sw.setToolTip("Click-Through Ghost Mode for this game")
+            ghost_sw.setToolTip("Auto-enable Click-Through when this game is focused")
             ghost_sw.toggled.connect(
                 lambda checked, pname=prof.process_name: self._on_toggle_profile_ghost(pname, checked)
             )
             row.addWidget(ghost_sw)
-
-            snap_btn = QPushButton("Set Pos", card)
-            snap_btn.setObjectName("HistoryMiniBtn")
-            snap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            snap_btn.setToolTip("Save current Overlay position to this game")
-            snap_btn.clicked.connect(
-                lambda _=False, pname=prof.process_name: self._on_snap_profile_pos(pname)
-            )
-            row.addWidget(snap_btn)
 
             del_btn = QPushButton("×", card)
             del_btn.setObjectName("HistoryDeleteBtn")
