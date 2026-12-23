@@ -1,19 +1,29 @@
 """Offline pronunciation / romanization for non-Latin lyrics (Japanese, Korean, Chinese, Cyrillic, etc.).
 
-Libraries are lazy-loaded on first use so English/Spanish/Latin tracks incur zero RAM overhead.
+Libraries are lazy-loaded on first use so English/Spanish/Latin tracks incur zero RAM overhead,
+and pykakasi's ~91 MB Kanji dictionary is automatically unloaded after idle periods.
 """
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import logging
 import re
+import sys
+import threading
 import unicodedata
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
+
+if TYPE_CHECKING:
+    from .models import LyricsResult
 
 logger = logging.getLogger(__name__)
 
 ROMANIZATION_MODES: tuple[str, ...] = ("off", "dual", "replace")
+KAKASI_IDLE_UNLOAD_SEC: float = 60.0
 
+_NON_LATIN_CANDIDATE_RE = re.compile(r"[^\x00-\u024F\u1E00-\u1EFF]")
 _KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]")
 _HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")
 _CJK_RE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF]")
@@ -42,8 +52,10 @@ _JP_PUNCT_MAP = str.maketrans(
     }
 )
 
+_KAKASI_LOCK = threading.Lock()
 _KAKASI_INSTANCE = None
 _KAKASI_FAILED = False
+_KAKASI_UNLOAD_TIMER: Optional[threading.Timer] = None
 
 
 def normalize_romanization_mode(value: str) -> str:
@@ -52,13 +64,12 @@ def normalize_romanization_mode(value: str) -> str:
 
 
 def has_non_latin_letters(text: str) -> bool:
-    """Return True if ``text`` contains any non-Latin alphabetic/ideographic characters."""
-    for ch in text:
+    """Fast check for whether ``text`` contains any non-Latin alphabetic/ideographic characters."""
+    if not text or not _NON_LATIN_CANDIDATE_RE.search(text):
+        return False
+    for match in _NON_LATIN_CANDIDATE_RE.finditer(text):
+        ch = match.group(0)
         if not ch.isalpha():
-            continue
-        code = ord(ch)
-        if code <= 0x024F or (0x1E00 <= code <= 0x1EFF):
-            # Basic Latin, Latin-1 Supplement, Latin Extended A/B/Additional (covers EN/ES/FR/DE/PT/VI/etc.)
             continue
         name = unicodedata.name(ch, "")
         if "LATIN" not in name:
@@ -91,9 +102,63 @@ def _clean_spacing(text: str) -> str:
     return s.strip()
 
 
-def _get_kakasi():
+def _trim_process_working_set() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetProcessWorkingSetSize(-1, -1, -1)
+    except Exception:
+        pass
+
+
+def _schedule_kakasi_unload_locked() -> None:
+    global _KAKASI_UNLOAD_TIMER
+    if _KAKASI_UNLOAD_TIMER is not None:
+        _KAKASI_UNLOAD_TIMER.cancel()
+        _KAKASI_UNLOAD_TIMER = None
+    if KAKASI_IDLE_UNLOAD_SEC <= 0:
+        return
+    timer = threading.Timer(KAKASI_IDLE_UNLOAD_SEC, unload_romanizer_caches, args=("idle",))
+    timer.daemon = True
+    timer.start()
+    _KAKASI_UNLOAD_TIMER = timer
+
+
+def unload_romanizer_caches(reason: str = "idle") -> bool:
+    """Release pykakasi's ~91 MB in-memory Kanji dictionary when idle or shutting down."""
+    global _KAKASI_INSTANCE, _KAKASI_UNLOAD_TIMER
+    freed = False
+    with _KAKASI_LOCK:
+        if _KAKASI_UNLOAD_TIMER is not None:
+            _KAKASI_UNLOAD_TIMER.cancel()
+            _KAKASI_UNLOAD_TIMER = None
+        if _KAKASI_INSTANCE is not None:
+            _KAKASI_INSTANCE = None
+            freed = True
+        try:
+            import pykakasi.kanji as _kj
+
+            if hasattr(_kj, "Kanwa") and isinstance(getattr(_kj.Kanwa, "_shared_state", None), dict):
+                if _kj.Kanwa._shared_state.get("_jisyo_table") is not None:
+                    _kj.Kanwa._shared_state["_jisyo_table"] = None
+                    freed = True
+            if hasattr(_kj, "Itaiji") and isinstance(getattr(_kj.Itaiji, "_shared_state", None), dict):
+                if _kj.Itaiji._shared_state.get("_itaijidict") is not None:
+                    _kj.Itaiji._shared_state["_itaijidict"] = None
+                    freed = True
+        except Exception:
+            pass
+    if freed:
+        gc.collect()
+        _trim_process_working_set()
+        logger.info("Unloaded Japanese Kanji romanizer dictionary (%s) to reclaim RAM", reason)
+    return freed
+
+
+def _get_kakasi_locked():
     global _KAKASI_INSTANCE, _KAKASI_FAILED
     if _KAKASI_INSTANCE is not None:
+        _schedule_kakasi_unload_locked()
         return _KAKASI_INSTANCE
     if _KAKASI_FAILED:
         return None
@@ -101,6 +166,7 @@ def _get_kakasi():
         import pykakasi
 
         _KAKASI_INSTANCE = pykakasi.kakasi()
+        _schedule_kakasi_unload_locked()
         return _KAKASI_INSTANCE
     except Exception as exc:
         _KAKASI_FAILED = True
@@ -109,11 +175,12 @@ def _get_kakasi():
 
 
 def _romanize_japanese(text: str) -> str:
-    kks = _get_kakasi()
-    if kks is None:
-        return _romanize_anyascii(text)
-    normalized = text.translate(_JP_PUNCT_MAP)
-    tokens = kks.convert(normalized)
+    with _KAKASI_LOCK:
+        kks = _get_kakasi_locked()
+        if kks is None:
+            return _romanize_anyascii(text)
+        normalized = text.translate(_JP_PUNCT_MAP)
+        tokens = kks.convert(normalized)
     out_parts: list[str] = []
     for item in tokens:
         orig = item.get("orig", "")
@@ -202,7 +269,7 @@ def romanize_line(text: str, script_hint: Optional[str] = None) -> str:
 
 
 def romanize_lines(lines: Sequence[str]) -> list[str]:
-    """Romanize a full sequence of lyric lines with song-level script detection.
+    """Romanize a full sequence of lyric lines with song-level script detection & deduplication.
 
     Returns a list of equal length where each item is the pronunciation string (or ``""``
     if that line is already Latin/instrumental).
@@ -210,4 +277,24 @@ def romanize_lines(lines: Sequence[str]) -> list[str]:
     script = detect_lyrics_script(lines)
     if script is None:
         return ["" for _ in lines]
-    return [romanize_line(ln, script_hint=script) for ln in lines]
+
+    cache: dict[str, str] = {}
+    out: list[str] = []
+    for ln in lines:
+        key = (ln or "").strip()
+        if not key:
+            out.append("")
+            continue
+        cached = cache.get(key)
+        if cached is None:
+            cached = romanize_line(key, script_hint=script)
+            cache[key] = cached
+        out.append(cached)
+    return out
+
+
+def precompute_romanization(result: "LyricsResult") -> "LyricsResult":
+    """Populate ``result.romanized_lines`` off the Qt UI thread for zero-stall playback."""
+    if result is not None and result.is_synced and result.romanized_lines is None:
+        result.romanized_lines = romanize_lines([ln.text for ln in result.synced_lines])
+    return result

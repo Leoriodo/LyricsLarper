@@ -514,9 +514,26 @@ class LyricsWidget(QWidget):
         return bool(self._lines)
 
     def get_plain_text(self) -> str:
-        """Return full lyrics text (from synced lines or plain view) for clipboard copying."""
+        """Return full lyrics text (respecting active pronunciation mode) for clipboard copying."""
         if self._lines:
-            return "\n".join(line.text for line in self._lines if line.text.strip())
+            out: list[str] = []
+            for idx, line in enumerate(self._lines):
+                orig = line.text.strip()
+                if not orig:
+                    continue
+                rom = (
+                    self._romanized_lines[idx]
+                    if idx < len(self._romanized_lines)
+                    else ""
+                )
+                if self._romanization_mode == "replace" and rom:
+                    out.append(rom)
+                elif self._romanization_mode == "dual" and rom:
+                    out.append(orig)
+                    out.append(f"  {rom}")
+                else:
+                    out.append(orig)
+            return "\n".join(out)
         if self._stack.currentIndex() == self._PAGE_PLAIN:
             return self._plain_edit.toPlainText().strip()
         return ""
@@ -652,7 +669,13 @@ class LyricsWidget(QWidget):
 
         if result.is_synced:
             self._lines = list(result.synced_lines)
-            if self._romanization_mode != "off":
+            if (
+                result.romanized_lines is not None
+                and len(result.romanized_lines) == len(self._lines)
+            ):
+                self._romanized_lines = list(result.romanized_lines)
+                self._romanized_computed = True
+            elif self._romanization_mode != "off":
                 self._romanized_lines = romanize_lines([ln.text for ln in self._lines])
                 self._romanized_computed = True
             for idx, line in enumerate(self._lines):

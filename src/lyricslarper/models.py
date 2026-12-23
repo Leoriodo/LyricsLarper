@@ -32,6 +32,7 @@ class LyricsResult:
     plain_lyrics: str = ""
     source: str = ""
     instrumental: bool = False
+    romanized_lines: Optional[list[str]] = None
 
     @property
     def is_synced(self) -> bool:

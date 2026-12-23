@@ -117,6 +117,7 @@ from ..recognizer import (
     shazam_retry_wait_remaining,
     should_skip_early_shazam_probe,
 )
+from ..romanizer import precompute_romanization, unload_romanizer_caches
 from ..settings import AppSettings, GameOverlayProfile, SettingsStore, clamp_rect_to_screens
 from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
 from ..theme import (
@@ -756,9 +757,8 @@ class IdentifyWorker(QThread):
                 return b""
 
             def _fetch_lyrics() -> LyricsResult:
-                if pre_lyrics is not None:
-                    return pre_lyrics
-                return LyricsFetcher().fetch(track)
+                res = pre_lyrics if pre_lyrics is not None else LyricsFetcher().fetch(track)
+                return precompute_romanization(res)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 art_fut = pool.submit(_fetch_art)
@@ -824,7 +824,7 @@ class HistoryLyricsWorker(QThread):
             if art:
                 self.cover_art_loaded.emit(art)
         if self._fetch_lyrics:
-            lyrics = LyricsFetcher().fetch(self._track)
+            lyrics = precompute_romanization(LyricsFetcher().fetch(self._track))
             self.lyrics_loaded.emit(lyrics)
 
 
@@ -979,6 +979,7 @@ class SmtcResolveWorker(QThread):
         if self._cancel_event.is_set():
             return
 
+        precompute_romanization(lyrics)
         track.match_offset = round(live_pos, 3)
         logger.info(
             "SMTC instant resolve (0 Shazam calls): %s @ %.2fs (%s)",
@@ -2796,6 +2797,10 @@ class MainWindow(QWidget):
             from ..vocal_fallback import unload_whisper_models
 
             unload_whisper_models("shutdown")
+        except Exception:
+            pass
+        try:
+            unload_romanizer_caches("shutdown")
         except Exception:
             pass
         destroy_hicons(self._win32_hicons)

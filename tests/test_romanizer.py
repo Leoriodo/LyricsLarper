@@ -10,12 +10,15 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from lyricslarper.models import LyricLine, LyricsResult
 from lyricslarper.romanizer import (
     detect_lyrics_script,
     has_non_latin_letters,
     normalize_romanization_mode,
+    precompute_romanization,
     romanize_line,
     romanize_lines,
+    unload_romanizer_caches,
 )
 from lyricslarper.settings import AppSettings, SettingsStore
 
@@ -77,3 +80,22 @@ class TestRomanizer:
         store.save(s)
         assert store.load().romanization_mode == "replace"
         assert AppSettings.from_dict({"romanization_mode": "invalid"}).romanization_mode == "dual"
+
+    def test_precompute_and_unload_romanizer_cache(self) -> None:
+        res = LyricsResult(
+            synced_lines=[
+                LyricLine(0.0, "夜に駆ける"),
+                LyricLine(3.0, "夜に駆ける"),  # duplicate chorus line hits cache
+            ],
+            source="lrclib",
+        )
+        precompute_romanization(res)
+        assert res.romanized_lines is not None
+        assert len(res.romanized_lines) == 2
+        assert res.romanized_lines[0] == res.romanized_lines[1]
+        assert "yoru" in res.romanized_lines[0].lower()
+
+        assert unload_romanizer_caches("test") is True
+        # Reloads cleanly after unloading
+        assert "yoru" in romanize_line("夜に駆ける").lower()
+        unload_romanizer_caches("test_cleanup")
