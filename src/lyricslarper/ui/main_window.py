@@ -119,7 +119,13 @@ from ..recognizer import (
 )
 from ..settings import AppSettings, GameOverlayProfile, SettingsStore, clamp_rect_to_screens
 from ..shortcuts import generate_app_icon, get_launcher_paths, render_app_icon_image
-from ..theme import ThemeConfig, ThemeStore, build_dynamic_theme_qss, hex_to_rgb
+from ..theme import (
+    ThemeConfig,
+    ThemeStore,
+    build_dynamic_theme_qss,
+    hex_to_rgb,
+    normalize_font_family,
+)
 from .history_panel import HistoryPanel
 from .icons import IconButton, render_vector_icon
 from .lyrics_picker_panel import LyricsPickerPanel
@@ -303,6 +309,8 @@ class OverlayLyricsCanvas(QWidget):
         self._current_text: str = initial_text
         self._next_text: str = ""
         self._base_font_size: int = 19
+        self._font_family: str = ""
+        self._transparent_mode: bool = False
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -314,6 +322,23 @@ class OverlayLyricsCanvas(QWidget):
         if size != self._base_font_size:
             self._base_font_size = size
             self.update()
+
+    def set_font_family(self, font_family: str) -> None:
+        cleaned = normalize_font_family(font_family)
+        if cleaned != self._font_family:
+            self._font_family = cleaned
+            self.update()
+
+    def set_transparent_mode(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._transparent_mode:
+            self._transparent_mode = flag
+            self.update()
+
+    def _make_font(self) -> QFont:
+        if self._font_family:
+            return QFont(self._font_family)
+        return QFont(self.font())
 
     def set_lines(self, current_text: str, next_text: str) -> bool:
         """Update displayed lines; returns True if text actually changed."""
@@ -343,7 +368,7 @@ class OverlayLyricsCanvas(QWidget):
         base_cur = max(14, min(20, self._base_font_size - 2))
         base_next = max(11, min(14, self._base_font_size - 6))
 
-        next_font = QFont(self.font())
+        next_font = self._make_font()
         next_font.setWeight(QFont.Weight.Medium)
         next_px = max(10, base_next - 1) if len(self._next_text) > 54 else base_next
         next_font.setPixelSize(next_px)
@@ -353,7 +378,7 @@ class OverlayLyricsCanvas(QWidget):
         max_cur_h = max(22, h - next_h - gap - 4)
 
         # Pick largest crisp pixel size that fits cleanly inside max_cur_h without clipping
-        cur_font = QFont(self.font())
+        cur_font = self._make_font()
         cur_font.setWeight(QFont.Weight.Bold)
         wrap_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
         chosen_cur_h = max_cur_h
@@ -369,27 +394,29 @@ class OverlayLyricsCanvas(QWidget):
         total_h = cur_draw_h + gap + next_h
         top_y = max(0, (h - total_h) // 2)
 
-        # Draw active lyric line
+        # Draw active lyric line (with crisp dark outline/drop shadow in transparent mode)
         painter.setFont(cur_font)
-        painter.setPen(QColor(255, 255, 255, 250))
         cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
-        painter.drawText(
-            cur_rect,
-            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
-            self._current_text,
-        )
+        cur_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
+        if self._transparent_mode:
+            painter.setPen(QColor(0, 0, 0, 220))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2)):
+                painter.drawText(cur_rect.translated(dx, dy), cur_flags, self._current_text)
+        painter.setPen(QColor(255, 255, 255, 255 if self._transparent_mode else 250))
+        painter.drawText(cur_rect, cur_flags, self._current_text)
 
         # Draw upcoming lyric line (elided cleanly to 1 line so it never overflows)
         if has_next:
             painter.setFont(next_font)
-            painter.setPen(QColor(203, 213, 225, 165))
             elided_next = next_fm.elidedText(self._next_text, Qt.TextElideMode.ElideRight, avail_w)
             nxt_rect = QRect(pad_x, top_y + cur_draw_h + gap, avail_w, next_h)
-            painter.drawText(
-                nxt_rect,
-                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
-                elided_next,
-            )
+            nxt_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            if self._transparent_mode:
+                painter.setPen(QColor(0, 0, 0, 200))
+                for dx, dy in ((-1, 0), (1, 0), (0, 1), (0, 2)):
+                    painter.drawText(nxt_rect.translated(dx, dy), nxt_flags, elided_next)
+            painter.setPen(QColor(241, 245, 249, 220) if self._transparent_mode else QColor(203, 213, 225, 165))
+            painter.drawText(nxt_rect, nxt_flags, elided_next)
 
 
 def _is_interactive_widget(widget: Optional[QWidget], root: QWidget) -> bool:
@@ -1060,6 +1087,7 @@ class MainWindow(QWidget):
 
         # Window chrome / mode state
         self._drag_offset: Optional[QPoint] = None
+        self._window_hovered: bool = False
         self._overlay_mode = False
         self._overlay_progress: float = 0.0
         self._overlay_progress_px: int = -1
@@ -1164,6 +1192,9 @@ class MainWindow(QWidget):
         title_bar = QWidget(full_page)
         title_bar.setObjectName("TitleBar")
         title_bar.setFixedHeight(32)
+        tb_sp = title_bar.sizePolicy()
+        tb_sp.setRetainSizeWhenHidden(True)
+        title_bar.setSizePolicy(tb_sp)
         self._title_bar = title_bar
         title_row = QHBoxLayout(title_bar)
         title_row.setContentsMargins(2, 0, 0, 0)
@@ -1186,6 +1217,7 @@ class MainWindow(QWidget):
         self._source_pill_btn.setToolTip("Switch between System Audio and per-app capture")
         self._source_menu = QMenu(self)
         self._source_menu.aboutToShow.connect(self._populate_source_menu)
+        self._source_menu.aboutToHide.connect(self._sync_hover_after_menu)
         self._source_pill_btn.setMenu(self._source_menu)
         title_row.addWidget(self._source_pill_btn)
 
@@ -1269,6 +1301,10 @@ class MainWindow(QWidget):
         # 2. Clean Now-Playing Card (Cover Art + Track Meta + Hero Spot Pill + ••• Menu)
         np_card = QFrame(full_page)
         np_card.setObjectName("NowPlayingCard")
+        np_sp = np_card.sizePolicy()
+        np_sp.setRetainSizeWhenHidden(True)
+        np_card.setSizePolicy(np_sp)
+        self._np_card = np_card
         track_row = QHBoxLayout(np_card)
         track_row.setContentsMargins(10, 10, 10, 10)
         track_row.setSpacing(12)
@@ -1329,6 +1365,7 @@ class MainWindow(QWidget):
         )
         self._more_btn.setEnabled(True)
         self._more_menu = QMenu(self)
+        self._more_menu.aboutToHide.connect(self._sync_hover_after_menu)
 
         self._act_switch_lyrics = QAction("Search Song / Switch Lyrics...", self)
         self._act_switch_lyrics.triggered.connect(self.open_lyrics_picker)
@@ -1439,6 +1476,10 @@ class MainWindow(QWidget):
         dock = QFrame(full_page)
         dock.setObjectName("PlaybackDock")
         dock.setFixedHeight(44)
+        dock_sp = dock.sizePolicy()
+        dock_sp.setRetainSizeWhenHidden(True)
+        dock.setSizePolicy(dock_sp)
+        self._footer_dock = dock
         footer_row = QHBoxLayout(dock)
         footer_row.setContentsMargins(8, 6, 8, 6)
         footer_row.setSpacing(8)
@@ -1510,19 +1551,23 @@ class MainWindow(QWidget):
         overlay_layout.setContentsMargins(6, 0, 6, 0)
         overlay_layout.setSpacing(2)
 
-        ov_top = QHBoxLayout()
+        self._ov_top_bar = QWidget(overlay_page)
+        ov_top_sp = self._ov_top_bar.sizePolicy()
+        ov_top_sp.setRetainSizeWhenHidden(True)
+        self._ov_top_bar.setSizePolicy(ov_top_sp)
+        ov_top = QHBoxLayout(self._ov_top_bar)
         ov_top.setContentsMargins(0, 0, 0, 0)
         ov_top.setSpacing(6)
 
-        self._ov_pulse = ListeningPulseWidget(overlay_page)
+        self._ov_pulse = ListeningPulseWidget(self._ov_top_bar)
         ov_top.addWidget(self._ov_pulse)
 
-        self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", overlay_page)
+        self._ov_track_label = ElidedLabel(f"{APP_NAME} Overlay", self._ov_top_bar)
         self._ov_track_label.setObjectName("OverlayTrackMeta")
         ov_top.addWidget(self._ov_track_label, 1)
 
         # Hover-only micro sync nudge pills (hidden until cursor hovers over Overlay)
-        self._ov_nudge_widget = QWidget(overlay_page)
+        self._ov_nudge_widget = QWidget(self._ov_top_bar)
         ov_nudge_layout = QHBoxLayout(self._ov_nudge_widget)
         ov_nudge_layout.setContentsMargins(0, 0, 0, 0)
         ov_nudge_layout.setSpacing(3)
@@ -1557,7 +1602,7 @@ class MainWindow(QWidget):
             size=26,
             icon_size=14,
             checkable=True,
-            parent=overlay_page,
+            parent=self._ov_top_bar,
         )
         self._ov_clickthrough_btn.toggled.connect(self.set_click_through)
         ov_top.addWidget(self._ov_clickthrough_btn)
@@ -1567,12 +1612,12 @@ class MainWindow(QWidget):
             "Return to full lyrics view",
             size=26,
             icon_size=14,
-            parent=overlay_page,
+            parent=self._ov_top_bar,
         )
         self._ov_expand_btn.clicked.connect(lambda: self.set_overlay_mode(False))
         ov_top.addWidget(self._ov_expand_btn)
 
-        overlay_layout.addLayout(ov_top)
+        overlay_layout.addWidget(self._ov_top_bar)
 
         self._overlay_canvas = OverlayLyricsCanvas(
             f"Press {self._hotkey_pretty} to spot a track", overlay_page
@@ -1812,7 +1857,60 @@ class MainWindow(QWidget):
     # Painting & Window Dragging
     # ------------------------------------------------------------------
 
+    def _is_popup_menu_open(self) -> bool:
+        return bool(
+            (hasattr(self, "_source_menu") and self._source_menu.isVisible())
+            or (hasattr(self, "_more_menu") and self._more_menu.isVisible())
+        )
+
+    def _is_transparent_lyrics_active(self) -> bool:
+        """Return True when Lyrics-Only Transparent Mode should hide the card background."""
+        if not self._theme_config.lyrics_only_transparent:
+            return False
+        if self._overlay_mode:
+            return True
+        if hasattr(self, "_content_stack"):
+            return self._content_stack.currentIndex() == self._VIEW_LYRICS
+        return True
+
+    def _sync_hover_after_menu(self) -> None:
+        QTimer.singleShot(
+            15,
+            lambda: self._update_transparent_chrome(
+                hovered=self.rect().contains(self.mapFromGlobal(self.cursor().pos()))
+            ),
+        )
+
+    def _update_transparent_chrome(self, hovered: Optional[bool] = None) -> None:
+        """Show/hide window chrome when Lyrics-Only Transparent Mode is active."""
+        if hovered is not None:
+            self._window_hovered = bool(hovered)
+
+        transparent_active = self._is_transparent_lyrics_active()
+        show_chrome = (not transparent_active) or (
+            (self._window_hovered or self._is_popup_menu_open()) and not self._click_through
+        )
+
+        changed = False
+        for widget_name in ("_ov_top_bar", "_title_bar", "_np_card", "_footer_dock"):
+            widget = getattr(self, widget_name, None)
+            if widget is not None and widget.isVisible() != show_chrome:
+                widget.setVisible(show_chrome)
+                changed = True
+
+        self._update_overlay_hover_controls(hovered=self._window_hovered)
+        if changed or transparent_active:
+            self.update()
+
     def paintEvent(self, _event) -> None:
+        transparent_active = self._is_transparent_lyrics_active()
+        if transparent_active:
+            show_hover_chrome = (
+                (self._window_hovered or self._is_popup_menu_open()) and not self._click_through
+            )
+            if not show_hover_chrome:
+                return
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -1828,9 +1926,26 @@ class MainWindow(QWidget):
         path.addRoundedRect(rect, radius, radius)
         painter.setClipPath(path)
 
+        base_r, base_g, base_b = self._theme_config.preset_obj.base_rgb
+        if transparent_active:
+            # Subtle dark glass reveal while hovering so controls & drag areas stay clear
+            painter.fillPath(path, QColor(base_r, base_g, base_b, 150))
+            if self._overlay_mode and not is_max and self._overlay_progress > 0.002:
+                bar_h = 2.5
+                bar_y = float(self.height()) - bar_h
+                ar, ag, ab = hex_to_rgb(self._theme_config.accent_color)
+                painter.fillRect(QRectF(0.0, bar_y, float(self.width()), bar_h), QColor(255, 255, 255, 22))
+                fill_w = max(4.0, float(self.width()) * min(1.0, max(0.0, self._overlay_progress)))
+                painter.fillRect(QRectF(0.0, bar_y, fill_w, bar_h), QColor(ar, ag, ab, 215))
+            if not is_max:
+                painter.setClipping(False)
+                painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(rect, radius, radius)
+            return
+
         # Base dark translucent glass backdrop tinted by active theme & opacity
         opacity_ratio = self._theme_config.background_opacity / 100.0
-        base_r, base_g, base_b = self._theme_config.preset_obj.base_rgb
         base_alpha = int(round((225 if self._overlay_mode else 255) * opacity_ratio))
         painter.fillPath(path, QColor(base_r, base_g, base_b, max(120, min(255, base_alpha))))
 
@@ -1887,12 +2002,14 @@ class MainWindow(QWidget):
         super().changeEvent(event)
 
     def enterEvent(self, event) -> None:
-        self._update_overlay_hover_controls(hovered=True)
+        self._update_transparent_chrome(hovered=True)
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         self._clear_all_stale_hovers()
-        self._update_overlay_hover_controls(hovered=False)
+        still_inside = self.rect().contains(self.mapFromGlobal(self.cursor().pos()))
+        if not self._is_popup_menu_open() and not still_inside:
+            self._update_transparent_chrome(hovered=False)
         super().leaveEvent(event)
 
     def _update_overlay_hover_controls(self, hovered: bool) -> None:
@@ -1986,10 +2103,18 @@ class MainWindow(QWidget):
             if msg_id in (WM_NCMOUSELEAVE, WM_MOUSELEAVE):
                 self._max_btn_pressed = False
                 self._clear_all_stale_hovers()
+                if (
+                    self._window_hovered
+                    and not self._is_popup_menu_open()
+                    and not self.rect().contains(self.mapFromGlobal(self.cursor().pos()))
+                ):
+                    self._update_transparent_chrome(hovered=False)
                 return super().nativeEvent(eventType, message)
 
             if msg_id == WM_NCMOUSEMOVE:
                 track_nc_mouse_leave(hwnd)
+                if not self._window_hovered and not self._click_through:
+                    self._update_transparent_chrome(hovered=True)
                 if int(msg.wParam) != HTMAXBUTTON:
                     self._clear_all_stale_hovers()
                 return super().nativeEvent(eventType, message)
@@ -2245,7 +2370,7 @@ class MainWindow(QWidget):
             self._sync_win32_styles()
             self._lyrics_widget.force_recenter()
 
-        self._update_overlay_hover_controls(hovered=self.underMouse())
+        self._update_transparent_chrome(hovered=self.underMouse())
         self.update()
 
     def toggle_overlay_mode(self) -> None:
@@ -2325,7 +2450,7 @@ class MainWindow(QWidget):
             self.set_always_on_top(True)
 
         self._apply_window_flags()
-        self._update_overlay_hover_controls(hovered=self.underMouse())
+        self._update_transparent_chrome(hovered=self.underMouse())
         if enabled:
             hint = f" ({self._clickthrough_hotkey_pretty} to disable)" if self._clickthrough_hotkey_pretty else ""
             self._set_status(f"Click-Through ON{hint}")
@@ -2586,6 +2711,7 @@ class MainWindow(QWidget):
             self._refresh_history_panel()
         elif view_index == self._VIEW_LYRICS:
             self._lyrics_widget.force_recenter()
+        self._update_transparent_chrome(hovered=self.underMouse())
 
     def open_lyrics_picker(self) -> None:
         query = self._current_track.display_name if self._current_track else ""
@@ -2788,7 +2914,12 @@ class MainWindow(QWidget):
         self._ov_pulse.set_accent_color(cfg.accent_color)
         for btn in self._icon_buttons:
             btn.set_accent_color(cfg.accent_color)
-        self._lyrics_widget.set_theme_style(cfg.accent_color, cfg.lyric_font_size)
+        self._lyrics_widget.set_theme_style(
+            cfg.accent_color,
+            cfg.lyric_font_size,
+            font_family=cfg.lyric_font_family,
+            transparent_mode=cfg.lyrics_only_transparent,
+        )
         self._theme_panel.set_config(cfg)
         if hasattr(self, "_toast_banner") and self._toast_banner is not None:
             self._toast_banner.set_theme(cfg.accent_color, cfg.preset_obj.base_rgb)
@@ -2801,12 +2932,15 @@ class MainWindow(QWidget):
             c2 = QColor(*preset.secondary_rgb)
         self._animate_ambient_to(c1, c2)
         self._overlay_canvas.set_base_font_size(cfg.lyric_font_size)
+        self._overlay_canvas.set_font_family(cfg.lyric_font_family)
+        self._overlay_canvas.set_transparent_mode(cfg.lyrics_only_transparent)
         if self._overlay_mode:
             if self._lyrics_widget.has_synced_lyrics:
                 cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
                 self._on_overlay_lines_changed(cur_line, nxt_line)
             else:
                 self._overlay_canvas.update()
+        self._update_transparent_chrome(hovered=self.underMouse())
         self.update()
 
     # ------------------------------------------------------------------

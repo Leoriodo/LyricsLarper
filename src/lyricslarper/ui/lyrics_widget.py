@@ -13,9 +13,10 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QCursor, QMouseEvent, QPixmap
+from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -28,7 +29,22 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import LyricLine, LyricsResult, find_active_line_index
-from ..theme import hex_to_rgb
+from ..theme import hex_to_rgb, normalize_font_family
+
+
+def _apply_text_shadow(widget: QWidget, enabled: bool, blur: float = 10.0, alpha: int = 230) -> None:
+    """Attach or remove a crisp dark drop shadow so transparent floating text stays legible."""
+    if not enabled:
+        if widget.graphicsEffect() is not None:
+            widget.setGraphicsEffect(None)
+        return
+    effect = widget.graphicsEffect()
+    if not isinstance(effect, QGraphicsDropShadowEffect):
+        effect = QGraphicsDropShadowEffect(widget)
+        widget.setGraphicsEffect(effect)
+    effect.setBlurRadius(blur)
+    effect.setOffset(0.0, 1.5)
+    effect.setColor(QColor(0, 0, 0, alpha))
 
 
 class LyricLineLabel(QLabel):
@@ -42,6 +58,8 @@ class LyricLineLabel(QLabel):
         parent: Optional[QWidget] = None,
         accent_hex: str = "#38BDF8",
         active_font_size: int = 19,
+        font_family: str = "",
+        transparent_mode: bool = False,
     ) -> None:
         display_text = line.text if line.text.strip() else "♪  •  •  •  ♪"
         super().__init__(display_text, parent)
@@ -50,6 +68,8 @@ class LyricLineLabel(QLabel):
         self._hovered = False
         self._accent_hex = accent_hex
         self._active_font_size = active_font_size
+        self._font_family = normalize_font_family(font_family)
+        self._transparent_mode = bool(transparent_mode)
 
         self.setWordWrap(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -58,9 +78,17 @@ class LyricLineLabel(QLabel):
         self.setToolTip(f"Click to sync lyrics to {int(line.time_sec // 60)}:{int(line.time_sec % 60):02d}")
         self._apply_style()
 
-    def set_theme_style(self, accent_hex: str, active_font_size: int) -> None:
+    def set_theme_style(
+        self,
+        accent_hex: str,
+        active_font_size: int,
+        font_family: str = "",
+        transparent_mode: bool = False,
+    ) -> None:
         self._accent_hex = accent_hex
         self._active_font_size = max(15, min(26, int(active_font_size)))
+        self._font_family = normalize_font_family(font_family)
+        self._transparent_mode = bool(transparent_mode)
         self._apply_style()
 
     def set_visual_state(self, state: str) -> None:
@@ -75,15 +103,19 @@ class LyricLineLabel(QLabel):
         active_px = self._active_font_size
         next_px = max(12, active_px - 4)
         other_px = max(11, active_px - 5)
+        font_rule = f'font-family: "{self._font_family}";' if self._font_family else ""
 
         if self._state == "active":
+            active_bg = hover_bg if self._transparent_mode else f"rgba({r}, {g}, {b}, 0.14)"
+            _apply_text_shadow(self, self._transparent_mode, blur=12.0, alpha=245)
             self.setStyleSheet(
                 f"""
                 QLabel {{
                     color: #FFFFFF;
+                    {font_rule}
                     font-size: {active_px}px;
                     font-weight: 700;
-                    background-color: rgba({r}, {g}, {b}, 0.14);
+                    background-color: {active_bg};
                     border: none;
                     border-radius: 14px;
                     padding: 10px 18px;
@@ -91,10 +123,13 @@ class LyricLineLabel(QLabel):
                 """
             )
         elif self._state == "next":
+            next_color = "rgba(248, 250, 252, 0.86)" if self._transparent_mode else "rgba(241, 245, 249, 0.70)"
+            _apply_text_shadow(self, self._transparent_mode, blur=9.0, alpha=225)
             self.setStyleSheet(
                 f"""
                 QLabel {{
-                    color: rgba(241, 245, 249, 0.70);
+                    color: {next_color};
+                    {font_rule}
                     font-size: {next_px}px;
                     font-weight: 500;
                     background-color: {hover_bg};
@@ -104,10 +139,13 @@ class LyricLineLabel(QLabel):
                 """
             )
         elif self._state == "past":
+            past_color = "rgba(226, 232, 240, 0.46)" if self._transparent_mode else "rgba(203, 213, 225, 0.34)"
+            _apply_text_shadow(self, self._transparent_mode, blur=7.0, alpha=190)
             self.setStyleSheet(
                 f"""
                 QLabel {{
-                    color: rgba(203, 213, 225, 0.34);
+                    color: {past_color};
+                    {font_rule}
                     font-size: {other_px}px;
                     font-weight: 400;
                     background-color: {hover_bg};
@@ -117,10 +155,13 @@ class LyricLineLabel(QLabel):
                 """
             )
         else:  # upcoming
+            up_color = "rgba(226, 232, 240, 0.68)" if self._transparent_mode else "rgba(226, 232, 240, 0.54)"
+            _apply_text_shadow(self, self._transparent_mode, blur=8.0, alpha=205)
             self.setStyleSheet(
                 f"""
                 QLabel {{
-                    color: rgba(226, 232, 240, 0.54);
+                    color: {up_color};
+                    {font_rule}
                     font-size: {other_px}px;
                     font-weight: 500;
                     background-color: {hover_bg};
@@ -168,6 +209,8 @@ class LyricsWidget(QWidget):
         self._scroll_anim: Optional[QPropertyAnimation] = None
         self._accent_hex: str = "#38BDF8"
         self._active_font_size: int = 19
+        self._font_family: str = ""
+        self._transparent_mode: bool = False
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -317,11 +360,34 @@ class LyricsWidget(QWidget):
         self._stack.setCurrentIndex(self._PAGE_MESSAGE)
         self.active_lines_changed.emit(title, subtitle)
 
-    def set_theme_style(self, accent_hex: str, active_font_size: int) -> None:
+    def set_theme_style(
+        self,
+        accent_hex: str,
+        active_font_size: int,
+        font_family: str = "",
+        transparent_mode: bool = False,
+    ) -> None:
         self._accent_hex = accent_hex
         self._active_font_size = max(15, min(26, int(active_font_size)))
+        self._font_family = normalize_font_family(font_family)
+        self._transparent_mode = bool(transparent_mode)
+
+        self._scroll_area.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._transparent_mode
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        _apply_text_shadow(self._plain_edit, self._transparent_mode, blur=9.0, alpha=225)
+        _apply_text_shadow(self._message_title, self._transparent_mode, blur=10.0, alpha=230)
+        _apply_text_shadow(self._message_subtitle, self._transparent_mode, blur=8.0, alpha=215)
+
         for widget in self._line_widgets:
-            widget.set_theme_style(self._accent_hex, self._active_font_size)
+            widget.set_theme_style(
+                self._accent_hex,
+                self._active_font_size,
+                font_family=self._font_family,
+                transparent_mode=self._transparent_mode,
+            )
         if self._line_widgets:
             QTimer.singleShot(20, self._scroll_active_to_center)
 
@@ -339,6 +405,8 @@ class LyricsWidget(QWidget):
                     self._synced_container,
                     accent_hex=self._accent_hex,
                     active_font_size=self._active_font_size,
+                    font_family=self._font_family,
+                    transparent_mode=self._transparent_mode,
                 )
                 label.line_clicked.connect(self._on_line_clicked)
                 self._synced_layout.addWidget(label)

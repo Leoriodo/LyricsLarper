@@ -19,6 +19,7 @@ from lyricslarper.theme import (
     ThemeStore,
     build_dynamic_theme_qss,
     hex_to_rgb,
+    normalize_font_family,
     normalize_hex_color,
 )
 
@@ -106,6 +107,8 @@ class TestThemeStoreAndConfig:
         assert default_cfg.preset == "midnight"
         assert default_cfg.background_opacity == 90
         assert default_cfg.lyric_font_size == 19
+        assert default_cfg.lyric_font_family == ""
+        assert default_cfg.lyrics_only_transparent is False
 
         custom = ThemeConfig(
             preset="aurora",
@@ -113,6 +116,8 @@ class TestThemeStoreAndConfig:
             background_opacity=150,  # should clamp to 100
             dynamic_cover_tint=False,
             lyric_font_size=10,  # should clamp to 15
+            lyric_font_family="Georgia",
+            lyrics_only_transparent=True,
         )
         store.save(custom)
         reloaded = store.load()
@@ -121,6 +126,8 @@ class TestThemeStoreAndConfig:
         assert reloaded.background_opacity == 100
         assert reloaded.dynamic_cover_tint is False
         assert reloaded.lyric_font_size == 15
+        assert reloaded.lyric_font_family == "Georgia"
+        assert reloaded.lyrics_only_transparent is True
 
     def test_invalid_preset_and_hex_fallback(self) -> None:
         cfg = ThemeConfig.from_dict(
@@ -139,7 +146,21 @@ class TestThemeStoreAndConfig:
         assert hex_to_rgb("#38BDF8") == (56, 189, 248)
 
     def test_dynamic_qss_contains_accent_and_font_size(self) -> None:
-        cfg = ThemeConfig(preset="rose", accent_color="#F472B6", lyric_font_size=22)
+        cfg = ThemeConfig(
+            preset="rose",
+            accent_color="#F472B6",
+            lyric_font_size=22,
+            lyric_font_family="Cascadia Code",
+            lyrics_only_transparent=True,
+        )
         qss = build_dynamic_theme_qss(cfg)
         assert "rgba(244, 114, 182" in qss
         assert "font-size: 18px;" in qss
+        assert 'font-family: "Cascadia Code";' in qss
+
+    def test_font_family_sanitization_and_legacy_json(self) -> None:
+        assert normalize_font_family('  "Consolas"; color: red; {} ') == "Consolas color: red"
+        assert normalize_font_family("") == ""
+        legacy = ThemeConfig.from_dict({"preset": "frost", "background_opacity": 80})
+        assert legacy.lyric_font_family == ""
+        assert legacy.lyrics_only_transparent is False

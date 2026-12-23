@@ -1,14 +1,15 @@
-"""Live Theme Customization panel (presets, accent color, opacity, cover tint, font size)."""
+"""Live Theme Customization panel (presets, accent color, opacity, transparent mode, lyrics font)."""
 
 from __future__ import annotations
 
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont, QFontDatabase
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -20,11 +21,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..theme import ACCENT_SWATCHES, THEME_PRESETS, ThemeConfig
+from ..theme import ACCENT_SWATCHES, THEME_PRESETS, ThemeConfig, normalize_font_family
+
+_CURATED_LYRIC_FONTS: tuple[str, ...] = (
+    "Segoe UI",
+    "Segoe UI Variable Display",
+    "Inter",
+    "Montserrat",
+    "Poppins",
+    "Roboto",
+    "Bahnschrift",
+    "Calibri",
+    "Candara",
+    "Trebuchet MS",
+    "Verdana",
+    "Arial",
+    "Georgia",
+    "Cambria",
+    "Garamond",
+    "Times New Roman",
+    "Cascadia Code",
+    "Consolas",
+    "Courier New",
+    "Comic Sans MS",
+    "Impact",
+)
 
 
 class _IgnoreWheelFilter(QObject):
-    """Prevents mouse-wheel scrolling from accidentally changing sliders inside a scroll area."""
+    """Prevents mouse-wheel scrolling from accidentally changing sliders/combos inside a scroll area."""
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.Wheel:
@@ -179,7 +204,20 @@ class ThemePanel(QWidget):
 
         layout.addLayout(swatch_row)
 
-        # 3. Dynamic cover art tint toggle
+        # 3. Lyrics-only transparent mode + dynamic cover art tint toggles
+        self._transparent_cb = QCheckBox("Lyrics-only mode (no background, transparent)", body)
+        self._transparent_cb.setObjectName("ThemeCheckBox")
+        self._transparent_cb.toggled.connect(self._on_transparent_toggled)
+        layout.addWidget(self._transparent_cb)
+
+        transparent_hint = QLabel(
+            "Hides the window background and chrome on the lyrics & overlay views so only floating lyrics appear. Hover over lyrics to reveal controls.",
+            body,
+        )
+        transparent_hint.setObjectName("SettingHintLabel")
+        transparent_hint.setWordWrap(True)
+        layout.addWidget(transparent_hint)
+
         self._dynamic_tint_cb = QCheckBox("Dynamic ambient gradient from cover art", body)
         self._dynamic_tint_cb.setObjectName("ThemeCheckBox")
         self._dynamic_tint_cb.toggled.connect(self._on_dynamic_tint_toggled)
@@ -203,7 +241,25 @@ class ThemePanel(QWidget):
         self._opacity_slider.installEventFilter(self._no_wheel_filter)
         layout.addWidget(self._opacity_slider)
 
-        # 5. Lyric font size slider
+        # 5. Lyrics font family selector + live preview
+        ff_lbl = QLabel("Lyrics Font", body)
+        ff_lbl.setObjectName("SettingSectionLabel")
+        layout.addWidget(ff_lbl)
+
+        self._font_combo = QComboBox(body)
+        self._font_combo.setObjectName("SettingsCombo")
+        self._font_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._font_combo.installEventFilter(self._no_wheel_filter)
+        self._populate_font_combo()
+        self._font_combo.currentIndexChanged.connect(self._on_font_family_changed)
+        layout.addWidget(self._font_combo)
+
+        self._font_preview_lbl = QLabel("♪ Singing along in real time ♪", body)
+        self._font_preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._font_preview_lbl.setWordWrap(True)
+        layout.addWidget(self._font_preview_lbl)
+
+        # 6. Lyric font size slider
         fs_header = QHBoxLayout()
         fs_lbl = QLabel("Lyrics Font Size", body)
         fs_lbl.setObjectName("SettingSectionLabel")
@@ -241,6 +297,10 @@ class ThemePanel(QWidget):
             sw.setChecked(hex_color == active_hex)
             sw.blockSignals(False)
 
+        self._transparent_cb.blockSignals(True)
+        self._transparent_cb.setChecked(self._config.lyrics_only_transparent)
+        self._transparent_cb.blockSignals(False)
+
         self._dynamic_tint_cb.blockSignals(True)
         self._dynamic_tint_cb.setChecked(self._config.dynamic_cover_tint)
         self._dynamic_tint_cb.blockSignals(False)
@@ -250,10 +310,81 @@ class ThemePanel(QWidget):
         self._opacity_slider.blockSignals(False)
         self._opacity_value_lbl.setText(f"{self._config.background_opacity}%")
 
+        self._font_combo.blockSignals(True)
+        target_family = self._config.lyric_font_family
+        idx = self._find_font_index(target_family)
+        if idx < 0 and target_family:
+            self._font_combo.addItem(target_family, target_family)
+            idx = self._font_combo.count() - 1
+        self._font_combo.setCurrentIndex(max(0, idx))
+        self._font_combo.blockSignals(False)
+
         self._font_slider.blockSignals(True)
         self._font_slider.setValue(self._config.lyric_font_size)
         self._font_slider.blockSignals(False)
         self._font_value_lbl.setText(f"{self._config.lyric_font_size}px")
+        self._update_font_preview()
+
+    def _populate_font_combo(self) -> None:
+        self._font_combo.clear()
+        self._font_combo.addItem("Default (Segoe UI)", "")
+
+        installed = [
+            fam for fam in QFontDatabase.families() if fam and not fam.startswith("@")
+        ]
+        installed_lookup = {fam.lower(): fam for fam in installed}
+        added: set[str] = set()
+
+        for fam in _CURATED_LYRIC_FONTS:
+            actual = installed_lookup.get(fam.lower())
+            if actual and actual.lower() not in added:
+                self._font_combo.addItem(actual, actual)
+                self._font_combo.setItemData(
+                    self._font_combo.count() - 1,
+                    QFont(actual, 10),
+                    Qt.ItemDataRole.FontRole,
+                )
+                added.add(actual.lower())
+
+        remaining = sorted(
+            (fam for fam in installed if fam.lower() not in added),
+            key=str.lower,
+        )
+        if remaining:
+            self._font_combo.insertSeparator(self._font_combo.count())
+            for fam in remaining:
+                self._font_combo.addItem(fam, fam)
+                self._font_combo.setItemData(
+                    self._font_combo.count() - 1,
+                    QFont(fam, 10),
+                    Qt.ItemDataRole.FontRole,
+                )
+
+    def _find_font_index(self, family: str) -> int:
+        needle = normalize_font_family(family).lower()
+        for i in range(self._font_combo.count()):
+            data = self._font_combo.itemData(i)
+            if isinstance(data, str) and data.lower() == needle:
+                return i
+        return 0 if not needle else -1
+
+    def _update_font_preview(self) -> None:
+        fam = self._config.lyric_font_family
+        font_rule = f'font-family: "{fam}";' if fam else ""
+        preview_px = max(14, min(22, self._config.lyric_font_size))
+        self._font_preview_lbl.setStyleSheet(
+            f"""
+            QLabel {{
+                color: rgba(248, 250, 252, 0.94);
+                {font_rule}
+                font-size: {preview_px}px;
+                font-weight: 700;
+                background-color: rgba(255, 255, 255, 0.045);
+                border-radius: 10px;
+                padding: 8px 10px;
+            }}
+            """
+        )
 
     def _emit_updated(self) -> None:
         self.set_config(self._config)
@@ -278,6 +409,10 @@ class ThemePanel(QWidget):
             self._config.accent_color = chosen.name().upper()
             self._emit_updated()
 
+    def _on_transparent_toggled(self, checked: bool) -> None:
+        self._config.lyrics_only_transparent = bool(checked)
+        self._emit_updated()
+
     def _on_dynamic_tint_toggled(self, checked: bool) -> None:
         self._config.dynamic_cover_tint = bool(checked)
         self._emit_updated()
@@ -287,9 +422,18 @@ class ThemePanel(QWidget):
         self._opacity_value_lbl.setText(f"{value}%")
         self.theme_changed.emit(self._config.normalized())
 
+    def _on_font_family_changed(self, index: int) -> None:
+        data = self._font_combo.itemData(index)
+        if data is None:
+            return
+        self._config.lyric_font_family = normalize_font_family(str(data))
+        self._update_font_preview()
+        self.theme_changed.emit(self._config.normalized())
+
     def _on_font_size_changed(self, value: int) -> None:
         self._config.lyric_font_size = int(value)
         self._font_value_lbl.setText(f"{value}px")
+        self._update_font_preview()
         self.theme_changed.emit(self._config.normalized())
 
     def _reset_defaults(self) -> None:

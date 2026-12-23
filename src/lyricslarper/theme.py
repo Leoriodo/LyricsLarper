@@ -15,6 +15,7 @@ from .history import get_app_data_dir
 logger = logging.getLogger(__name__)
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_UNSAFE_FONT_CHARS_RE = re.compile(r"""["';{}\r\n\\]""")
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,14 @@ def normalize_hex_color(value: str, fallback: str = "#38BDF8") -> str:
     return fallback.upper()
 
 
+def normalize_font_family(value: str) -> str:
+    """Sanitize a user-selected font family name for safe Qt/QSS use (empty = system default)."""
+    cleaned = _UNSAFE_FONT_CHARS_RE.sub("", str(value or "")).strip()
+    if len(cleaned) > 80:
+        cleaned = cleaned[:80].strip()
+    return cleaned
+
+
 def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     cleaned = normalize_hex_color(hex_color)
     return (
@@ -117,6 +126,8 @@ class ThemeConfig:
     background_opacity: int = 90
     dynamic_cover_tint: bool = True
     lyric_font_size: int = 19
+    lyric_font_family: str = ""
+    lyrics_only_transparent: bool = False
 
     def normalized(self) -> "ThemeConfig":
         preset_key = self.preset if self.preset in THEME_PRESETS else "midnight"
@@ -127,6 +138,8 @@ class ThemeConfig:
             background_opacity=max(55, min(100, int(self.background_opacity))),
             dynamic_cover_tint=bool(self.dynamic_cover_tint),
             lyric_font_size=max(15, min(26, int(self.lyric_font_size))),
+            lyric_font_family=normalize_font_family(self.lyric_font_family),
+            lyrics_only_transparent=bool(self.lyrics_only_transparent),
         )
 
     @property
@@ -158,6 +171,8 @@ class ThemeConfig:
             background_opacity=opacity,
             dynamic_cover_tint=bool(data.get("dynamic_cover_tint", True)),
             lyric_font_size=font_size,
+            lyric_font_family=normalize_font_family(str(data.get("lyric_font_family") or "")),
+            lyrics_only_transparent=bool(data.get("lyrics_only_transparent", False)),
         ).normalized()
 
 
@@ -165,6 +180,9 @@ def build_dynamic_theme_qss(config: ThemeConfig) -> str:
     """Generate dynamic QSS rules applying the chosen accent color and lyric sizing."""
     cfg = config.normalized()
     r, g, b = hex_to_rgb(cfg.accent_color)
+    plain_font_rule = (
+        f'    font-family: "{cfg.lyric_font_family}";\n' if cfg.lyric_font_family else ""
+    )
 
     return f"""
 QPushButton#IdentifyBtn {{
@@ -184,7 +202,7 @@ QPushButton#OffsetBadgeBtn {{
 QPlainTextEdit#PlainLyricsView {{
     selection-background-color: rgba({r}, {g}, {b}, 0.35);
     font-size: {max(12, cfg.lyric_font_size - 4)}px;
-}}
+{plain_font_rule}}}
 
 #OverlayTrackMeta {{
     color: rgba({r}, {g}, {b}, 0.90);
