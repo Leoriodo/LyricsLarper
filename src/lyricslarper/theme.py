@@ -241,6 +241,17 @@ QSlider::handle:horizontal {{
 QLineEdit#HistorySearchInput:focus {{
     border: 1px solid rgba({r}, {g}, {b}, 0.75);
 }}
+
+QPushButton#SegmentedTabBtn:checked {{
+    background-color: rgba({r}, {g}, {b}, 0.24);
+    color: #FFFFFF;
+}}
+
+QPushButton#HotkeyCaptureBtn[recording="true"] {{
+    background-color: rgba({r}, {g}, {b}, 0.22);
+    border: 1px solid rgba({r}, {g}, {b}, 0.85);
+    color: #FFFFFF;
+}}
 """
 
 

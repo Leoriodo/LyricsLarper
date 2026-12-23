@@ -468,3 +468,106 @@ QSlider::groove:horizontal {
     background: rgba(255, 255, 255, 0.14);
     border-radius: 3px;
 }
+
+/* Modern Frosted Settings Cards, Segmented Tabs & Hotkey Recorder */
+QFrame#SettingsCard {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 16px;
+}
+
+#SettingsCardTitle {
+    color: rgba(148, 163, 184, 0.82);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+}
+
+#SettingRowTitle {
+    color: rgba(248, 250, 252, 0.94);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#SettingRowSub {
+    color: rgba(148, 163, 184, 0.80);
+    font-size: 11px;
+}
+
+QFrame#SegmentedBar {
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 13px;
+}
+
+QPushButton#SegmentedTabBtn {
+    background: transparent;
+    color: rgba(203, 213, 225, 0.72);
+    border: none;
+    border-radius: 10px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QPushButton#SegmentedTabBtn:hover {
+    color: #FFFFFF;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+QPushButton#SegmentedTabBtn:checked {
+    background-color: rgba(56, 189, 248, 0.24);
+    color: #FFFFFF;
+}
+
+QPushButton#HotkeyCaptureBtn {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 10px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+    min-height: 18px;
+}
+
+QPushButton#HotkeyCaptureBtn:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+QPushButton#HotkeyCaptureBtn[empty="true"] {
+    color: rgba(148, 163, 184, 0.72);
+    font-weight: 500;
+}
+
+QPushButton#HotkeyClearBtn {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: rgba(203, 213, 225, 0.75);
+    border: none;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QPushButton#HotkeyClearBtn:hover {
+    background-color: rgba(239, 68, 68, 0.45);
+    color: #FFFFFF;
+}
+
+QPushButton#CollapseToggleBtn {
+    background: transparent;
+    color: rgba(203, 213, 225, 0.78);
+    border: none;
+    border-radius: 8px;
+    padding: 4px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+}
+
+QPushButton#CollapseToggleBtn:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #FFFFFF;
+}

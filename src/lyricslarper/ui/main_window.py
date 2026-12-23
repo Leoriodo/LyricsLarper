@@ -1002,9 +1002,9 @@ class MainWindow(QWidget):
 
     _VIEW_LYRICS = 0
     _VIEW_HISTORY = 1
-    _VIEW_THEME = 2
-    _VIEW_SETTINGS = 3
-    _VIEW_LYRICS_PICKER = 4
+    _VIEW_SETTINGS = 2
+    _VIEW_LYRICS_PICKER = 3
+    _VIEW_THEME = 100  # Virtual route: opens Settings on the Appearance tab
 
     def __init__(
         self,
@@ -1467,13 +1467,9 @@ class MainWindow(QWidget):
         self._history_panel.status_message.connect(self._set_status)
         self._content_stack.addWidget(self._history_panel)
 
-        self._theme_panel = ThemePanel(self._theme_config, self._content_stack)
-        self._theme_panel.theme_changed.connect(lambda cfg: self.apply_theme(cfg, persist=True))
-        self._theme_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
-        self._theme_panel.switch_to_settings.connect(lambda: self.set_active_view(self._VIEW_SETTINGS))
-        self._content_stack.addWidget(self._theme_panel)
-
-        self._settings_panel = SettingsPanel(self._settings, self._content_stack)
+        self._settings_panel = SettingsPanel(self._settings, self._theme_config, self._content_stack)
+        self._theme_panel = self._settings_panel.theme_panel
+        self._settings_panel.theme_changed.connect(lambda cfg: self.apply_theme(cfg, persist=True))
         self._settings_panel.settings_changed.connect(self.apply_settings)
         self._settings_panel.hotkeys_apply_requested.connect(self.rebind_hotkeys)
         self._settings_panel.back_requested.connect(lambda: self.set_active_view(self._VIEW_LYRICS))
@@ -1907,20 +1903,43 @@ class MainWindow(QWidget):
         )
 
     def _update_transparent_chrome(self, hovered: Optional[bool] = None) -> None:
-        """Show/hide window chrome when Lyrics-Only Transparent Mode is active."""
+        """Show/hide window chrome for Transparent Mode and reclaim space on sub-panels."""
         if hovered is not None:
             self._window_hovered = bool(hovered)
 
+        on_lyrics_view = (
+            not hasattr(self, "_content_stack")
+            or self._content_stack.currentIndex() == self._VIEW_LYRICS
+        )
         transparent_active = self._is_transparent_lyrics_active()
         show_chrome = (not transparent_active) or (
             (self._window_hovered or self._is_popup_menu_open()) and not self._click_through
         )
 
         changed = False
-        for widget_name in ("_ov_top_bar", "_title_bar", "_np_card", "_footer_dock"):
+        # Overlay top bar & main title bar follow transparent hover rules
+        for widget_name in ("_ov_top_bar", "_title_bar"):
             widget = getattr(self, widget_name, None)
             if widget is not None and widget.isVisible() != show_chrome:
                 widget.setVisible(show_chrome)
+                changed = True
+
+        # Now-Playing Card & Playback Dock collapse completely on Settings/History/Search
+        # to give sub-panels ~40% more vertical breathing room, while retaining size on Lyrics
+        # so hovering in Transparent Mode never shifts the lyrics vertically.
+        show_playback_chrome = on_lyrics_view and show_chrome
+        for widget_name in ("_np_card", "_footer_dock"):
+            widget = getattr(self, widget_name, None)
+            if widget is None:
+                continue
+            sp = widget.sizePolicy()
+            want_retain = on_lyrics_view
+            if sp.retainSizeWhenHidden() != want_retain:
+                sp.setRetainSizeWhenHidden(want_retain)
+                widget.setSizePolicy(sp)
+                changed = True
+            if widget.isVisible() != show_playback_chrome:
+                widget.setVisible(show_playback_chrome)
                 changed = True
 
         self._update_overlay_hover_controls(hovered=self._window_hovered)
@@ -2279,7 +2298,9 @@ class MainWindow(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Space:
             focused = QApplication.focusWidget()
-            if not isinstance(focused, (QLineEdit, QPlainTextEdit)):
+            if not isinstance(focused, (QLineEdit, QPlainTextEdit)) and (
+                focused is None or focused.objectName() != "HotkeyCaptureBtn"
+            ):
                 if self._current_track is not None:
                     self.toggle_pause_sync()
                     event.accept()
@@ -2741,10 +2762,12 @@ class MainWindow(QWidget):
     # ------------------------------------------------------------------
 
     def set_active_view(self, view_index: int) -> None:
+        if view_index == self._VIEW_THEME:
+            self._settings_panel.select_tab(SettingsPanel.TAB_APPEARANCE)
+            view_index = self._VIEW_SETTINGS
         valid = (
             self._VIEW_LYRICS,
             self._VIEW_HISTORY,
-            self._VIEW_THEME,
             self._VIEW_SETTINGS,
             self._VIEW_LYRICS_PICKER,
         )
@@ -2752,7 +2775,7 @@ class MainWindow(QWidget):
             view_index = self._VIEW_LYRICS
         self._content_stack.setCurrentIndex(view_index)
         self._history_btn.setChecked(view_index == self._VIEW_HISTORY)
-        self._settings_btn.setChecked(view_index in (self._VIEW_SETTINGS, self._VIEW_THEME))
+        self._settings_btn.setChecked(view_index == self._VIEW_SETTINGS)
         if view_index == self._VIEW_HISTORY:
             self._refresh_history_panel()
         elif view_index == self._VIEW_LYRICS:
@@ -2833,6 +2856,7 @@ class MainWindow(QWidget):
 
     def _check_updates_from_tray(self) -> None:
         self._open_panel_from_tray(self._VIEW_SETTINGS)
+        self._settings_panel.select_tab(SettingsPanel.TAB_HOTKEYS)
         self._settings_panel.trigger_update_check()
 
     def _run_silent_startup_update_check(self) -> None:
@@ -2995,7 +3019,7 @@ class MainWindow(QWidget):
                 transparent_mode=cfg.lyrics_only_transparent,
             )
 
-        self._theme_panel.set_config(cfg)
+        self._settings_panel.set_theme_config(cfg)
         if hasattr(self, "_tray_transparent_act"):
             self._tray_transparent_act.blockSignals(True)
             self._tray_transparent_act.setChecked(cfg.lyrics_only_transparent)

@@ -1,4 +1,4 @@
-"""In-app Settings panel (Hotkeys, Capture, Free Vocal AI Fallback, Auto-Spot, SMTC, Windows)."""
+"""Unified 4-tab Settings & Appearance panel with frosted cards, pill switches, and hotkey capture."""
 
 from __future__ import annotations
 
@@ -7,19 +7,18 @@ import sys
 import webbrowser
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -30,8 +29,18 @@ from ..history import get_app_data_dir
 from ..media_sync import is_smtc_available
 from ..settings import AppSettings, GameOverlayProfile
 from ..shortcuts import install_shortcuts, is_startup_enabled, set_startup_enabled
+from ..theme import ThemeConfig
 from ..updater import UpdateInfo, check_for_updates, download_and_apply_update
 from ..vocal_fallback import download_whisper_model, is_model_downloaded, is_whisper_available
+from .controls import (
+    HotkeyCaptureButton,
+    IgnoreWheelFilter,
+    SegmentedTabs,
+    SettingsCard,
+    SettingToggleRow,
+    ToggleSwitch,
+)
+from .theme_panel import ThemePanel
 
 
 class _ModelDownloadWorker(QThread):
@@ -83,21 +92,31 @@ class _UpdateInstallWorker(QThread):
         self.completed.emit(ok, msg)
 
 
-class _IgnoreWheelFilter(QObject):
-    """Prevents mouse-wheel scrolling from accidentally changing combos or sliders inside a scroll area."""
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel:
-            event.ignore()
-            return True
-        return super().eventFilter(watched, event)
+def _make_scroll_tab(parent: QWidget) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
+    scroll = QScrollArea(parent)
+    scroll.setObjectName("LyricsScrollArea")
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    body = QWidget(scroll)
+    layout = QVBoxLayout(body)
+    layout.setContentsMargins(0, 2, 4, 8)
+    layout.setSpacing(10)
+    scroll.setWidget(body)
+    return scroll, body, layout
 
 
 class SettingsPanel(QWidget):
-    """Interactive General Settings view inside MainWindow."""
+    """Unified 4-tab Preferences view (Appearance, Audio, Overlay, Hotkeys & App)."""
+
+    TAB_APPEARANCE = 0
+    TAB_AUDIO = 1
+    TAB_OVERLAY = 2
+    TAB_HOTKEYS = 3
 
     settings_changed = Signal(object)  # AppSettings
-    hotkeys_apply_requested = Signal(dict)  # {identify, clickthrough, overlay, pause, nudge_back, nudge_fwd}
+    theme_changed = Signal(object)  # ThemeConfig
+    hotkeys_apply_requested = Signal(dict)
     back_requested = Signal()
     switch_to_theme = Signal()
     status_message = Signal(str)
@@ -105,30 +124,34 @@ class SettingsPanel(QWidget):
     update_available = Signal(str)  # latest version string, or "" when up to date
 
     _MODEL_CHOICES: list[tuple[str, str]] = [
-        ("tiny", "Tiny — Fastest (~75 MB one-time download)"),
-        ("base", "Base — Balanced (~145 MB one-time download)"),
-        ("small", "Small — Highest accuracy (~480 MB, Recommended)"),
+        ("tiny", "Tiny — Fastest (~75 MB)"),
+        ("base", "Base — Balanced (~145 MB)"),
+        ("small", "Small — Best accuracy (~480 MB)"),
     ]
 
     def __init__(
         self,
         initial_settings: AppSettings,
+        initial_theme: Optional[ThemeConfig] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._settings = initial_settings.normalized()
-        self._no_wheel_filter = _IgnoreWheelFilter(self)
+        self._theme_config = (initial_theme or ThemeConfig()).normalized()
+        self._no_wheel_filter = IgnoreWheelFilter(self)
+        self._accent_hex: str = self._theme_config.accent_color
         self._dl_worker: Optional[_ModelDownloadWorker] = None
         self._upd_check_worker: Optional[_UpdateCheckWorker] = None
         self._upd_install_worker: Optional[_UpdateInstallWorker] = None
         self._pending_update: Optional[UpdateInfo] = None
         self._silent_update_check: bool = False
+        self._games_populated: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
-        root.setSpacing(8)
+        root.setSpacing(10)
 
-        # Header with Theme switcher
+        # Compact Header: Settings | [Reset Theme] [Done]
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
@@ -136,69 +159,145 @@ class SettingsPanel(QWidget):
         heading = QLabel("Settings", self)
         heading.setObjectName("PanelHeading")
         header.addWidget(heading)
-
-        theme_btn = QPushButton("Theme & Colors", self)
-        theme_btn.setObjectName("HistoryMiniBtn")
-        theme_btn.clicked.connect(self.switch_to_theme.emit)
-        header.addWidget(theme_btn)
-
         header.addStretch(1)
+
+        self._reset_theme_btn = QPushButton("Reset Theme", self)
+        self._reset_theme_btn.setObjectName("HistoryMiniBtn")
+        self._reset_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_theme_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        header.addWidget(self._reset_theme_btn)
 
         done_btn = QPushButton("Done", self)
         done_btn.setObjectName("ActionBtn")
+        done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        done_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         done_btn.clicked.connect(self.back_requested.emit)
         header.addWidget(done_btn)
-
         root.addLayout(header)
 
-        scroll = QScrollArea(self)
-        scroll.setObjectName("LyricsScrollArea")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Sleek 4-tab segmented bar
+        self._tabs = SegmentedTabs(["Appearance", "Audio", "Overlay", "Hotkeys"], self)
+        self._tabs.current_changed.connect(self._on_tab_changed)
+        root.addWidget(self._tabs)
 
-        body = QWidget(scroll)
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(2, 4, 6, 8)
-        layout.setSpacing(12)
+        self._tab_stack = QStackedWidget(self)
+        root.addWidget(self._tab_stack, 1)
 
-        # 1. Free Local Vocal AI Fallback (for Discord bots / Opus audio)
-        ai_header = QHBoxLayout()
-        ai_lbl = QLabel("Discord Fallback — Free Local Vocal AI", body)
-        ai_lbl.setObjectName("SettingSectionLabel")
-        ai_header.addWidget(ai_lbl)
-        ai_header.addStretch(1)
-        self._ai_badge = QLabel("", body)
-        self._ai_badge.setObjectName("SettingHintLabel")
-        ai_header.addWidget(self._ai_badge)
-        layout.addLayout(ai_header)
+        # ---- Tab 0: Appearance (embedded ThemePanel) ----
+        self.theme_panel = ThemePanel(self._theme_config, self._tab_stack, embedded=True)
+        self.theme_panel.theme_changed.connect(self._on_embedded_theme_changed)
+        self._reset_theme_btn.clicked.connect(self.theme_panel.reset_defaults)
+        self._tab_stack.addWidget(self.theme_panel)
 
-        ai_hint = QLabel(
-            "When Shazam misses on Discord voice bots, LyricsLarper listens to the sung lyrics "
-            "offline with local AI (zero accounts, zero API keys) and auto-syncs the karaoke clock.",
-            body,
+        # ---- Tab 1: Audio & Sync ----
+        audio_scroll, audio_body, audio_layout = _make_scroll_tab(self._tab_stack)
+        self._build_audio_tab(audio_body, audio_layout)
+        self._tab_stack.addWidget(audio_scroll)
+
+        # ---- Tab 2: Overlay & Games ----
+        ov_scroll, ov_body, ov_layout = _make_scroll_tab(self._tab_stack)
+        self._build_overlay_tab(ov_body, ov_layout)
+        self._tab_stack.addWidget(ov_scroll)
+
+        # ---- Tab 3: Hotkeys & App ----
+        hk_scroll, hk_body, hk_layout = _make_scroll_tab(self._tab_stack)
+        self._build_hotkeys_tab(hk_body, hk_layout)
+        self._tab_stack.addWidget(hk_scroll)
+
+        self._toggle_rows: list[SettingToggleRow] = [
+            self._auto_spot_cb,
+            self._smtc_cb,
+            self._vocal_cb,
+            self._ov_transparent_cb,
+            self._auto_game_overlay_cb,
+            self._startup_cb,
+        ]
+        self._toggle_switches: list[ToggleSwitch] = [self._gp_ghost_cb]
+
+        self.set_settings(self._settings)
+        self.set_theme_config(self._theme_config)
+        self.select_tab(self.TAB_APPEARANCE)
+
+    # ------------------------------------------------------------------
+    # Tab Builders
+    # ------------------------------------------------------------------
+
+    def _build_audio_tab(self, body: QWidget, layout: QVBoxLayout) -> None:
+        # Card 1: Playback & Sync
+        sync_card = SettingsCard("Playback & Sync", parent=body)
+        sc = sync_card.body_layout
+
+        self._auto_spot_cb = SettingToggleRow(
+            "Auto-Spot next song",
+            "Re-identify automatically when the current track ends",
+            parent=sync_card,
         )
-        ai_hint.setObjectName("SettingHintLabel")
-        ai_hint.setWordWrap(True)
-        layout.addWidget(ai_hint)
+        self._auto_spot_cb.toggled.connect(self._on_auto_spot_toggled)
+        sc.addWidget(self._auto_spot_cb)
+
+        smtc_ok = is_smtc_available()
+        self._smtc_cb = SettingToggleRow(
+            "Windows Media Sync (SMTC)",
+            "Auto-sync pause, seeking, and skipped tracks with Spotify / browser",
+            parent=sync_card,
+        )
+        self._smtc_cb.setEnabled(smtc_ok)
+        if not smtc_ok:
+            self._smtc_cb.setToolTip("Requires winrt-Windows.Media.Control on Windows")
+        self._smtc_cb.toggled.connect(self._on_smtc_toggled)
+        sc.addWidget(self._smtc_cb)
+
+        dur_header = QHBoxLayout()
+        dur_lbl = QLabel("Audio Capture Window", sync_card)
+        dur_lbl.setObjectName("SettingSectionLabel")
+        dur_header.addWidget(dur_lbl)
+        dur_header.addStretch(1)
+        self._dur_val_lbl = QLabel("8.0s", sync_card)
+        self._dur_val_lbl.setObjectName("SettingValueLabel")
+        dur_header.addWidget(self._dur_val_lbl)
+        sc.addLayout(dur_header)
+
+        self._dur_slider = QSlider(Qt.Orientation.Horizontal, sync_card)
+        self._dur_slider.setRange(40, 120)
+        self._dur_slider.setSingleStep(5)
+        self._dur_slider.setPageStep(10)
+        self._dur_slider.valueChanged.connect(self._on_duration_changed)
+        self._dur_slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._dur_slider.installEventFilter(self._no_wheel_filter)
+        sc.addWidget(self._dur_slider)
+
+        layout.addWidget(sync_card)
+
+        # Card 2: Discord Local Vocal AI Fallback
+        self._ai_badge = QLabel("", body)
+        self._ai_badge.setObjectName("HistorySourceBadge")
+        ai_card = SettingsCard("Discord Fallback — Local Vocal AI", badge=self._ai_badge, parent=body)
+        ac = ai_card.body_layout
 
         whisper_ok = is_whisper_available()
-        self._vocal_cb = QCheckBox(
-            "Enable free local Vocal-to-Lyrics fallback when Shazam misses", body
+        self._vocal_cb = SettingToggleRow(
+            "Enable Vocal-to-Lyrics fallback",
+            "Offline AI backup when Shazam misses on Discord music bots (zero API keys)",
+            parent=ai_card,
         )
-        self._vocal_cb.setObjectName("ThemeCheckBox")
         self._vocal_cb.setEnabled(whisper_ok)
         if not whisper_ok:
             self._vocal_cb.setToolTip("Requires faster-whisper installed in .venv")
         self._vocal_cb.toggled.connect(self._on_vocal_toggled)
-        layout.addWidget(self._vocal_cb)
+        ac.addWidget(self._vocal_cb)
+
+        self._ai_details_widget = QWidget(ai_card)
+        ai_det = QVBoxLayout(self._ai_details_widget)
+        ai_det.setContentsMargins(0, 2, 0, 0)
+        ai_det.setSpacing(6)
 
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
-        model_tag = QLabel("AI Model:", body)
-        model_tag.setFixedWidth(90)
+        model_tag = QLabel("Model:", self._ai_details_widget)
+        model_tag.setObjectName("SettingSectionLabel")
         model_row.addWidget(model_tag)
-        self._model_combo = QComboBox(body)
+
+        self._model_combo = QComboBox(self._ai_details_widget)
         self._model_combo.setObjectName("SettingsCombo")
         self._model_combo.setEnabled(whisper_ok)
         for key, label in self._MODEL_CHOICES:
@@ -208,15 +307,16 @@ class SettingsPanel(QWidget):
         self._model_combo.installEventFilter(self._no_wheel_filter)
         model_row.addWidget(self._model_combo, 1)
 
-        self._dl_model_btn = QPushButton("Download", body)
+        self._dl_model_btn = QPushButton("Download", self._ai_details_widget)
         self._dl_model_btn.setObjectName("HistoryMiniBtn")
+        self._dl_model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._dl_model_btn.setToolTip("Download this local AI model now")
         self._dl_model_btn.setVisible(False)
         self._dl_model_btn.clicked.connect(self._on_download_model)
         model_row.addWidget(self._dl_model_btn)
-        layout.addLayout(model_row)
+        ai_det.addLayout(model_row)
 
-        self._dl_box = QWidget(body)
+        self._dl_box = QWidget(self._ai_details_widget)
         dl_layout = QVBoxLayout(self._dl_box)
         dl_layout.setContentsMargins(0, 0, 0, 0)
         dl_layout.setSpacing(4)
@@ -233,127 +333,52 @@ class SettingsPanel(QWidget):
         dl_layout.addWidget(self._dl_bar)
 
         self._dl_box.setVisible(False)
-        layout.addWidget(self._dl_box)
+        ai_det.addWidget(self._dl_box)
 
-        # 2. Global Hotkeys
-        hk_lbl = QLabel("Global Hotkeys (pynput format)", body)
-        hk_lbl.setObjectName("SettingSectionLabel")
-        layout.addWidget(hk_lbl)
+        ac.addWidget(self._ai_details_widget)
+        layout.addWidget(ai_card)
+        layout.addStretch(1)
 
-        id_row = QHBoxLayout()
-        id_row.setSpacing(6)
-        id_tag = QLabel("Identify:", body)
-        id_tag.setFixedWidth(90)
-        id_row.addWidget(id_tag)
-        self._identify_hk_edit = QLineEdit(body)
-        self._identify_hk_edit.setObjectName("HistorySearchInput")
-        self._identify_hk_edit.setPlaceholderText("<ctrl>+<alt>+s")
-        id_row.addWidget(self._identify_hk_edit, 1)
-        layout.addLayout(id_row)
+    def _build_overlay_tab(self, body: QWidget, layout: QVBoxLayout) -> None:
+        # Card 1: Overlay Behavior
+        ov_card = SettingsCard("Overlay Behavior", parent=body)
+        oc = ov_card.body_layout
 
-        ct_row = QHBoxLayout()
-        ct_row.setSpacing(6)
-        ct_tag = QLabel("Click-Through:", body)
-        ct_tag.setFixedWidth(96)
-        ct_row.addWidget(ct_tag)
-        self._clickthrough_hk_edit = QLineEdit(body)
-        self._clickthrough_hk_edit.setObjectName("HistorySearchInput")
-        self._clickthrough_hk_edit.setPlaceholderText("<ctrl>+<alt>+t")
-        ct_row.addWidget(self._clickthrough_hk_edit, 1)
-        layout.addLayout(ct_row)
-
-        def _make_opt_hk_row(label: str, placeholder: str) -> QLineEdit:
-            row = QHBoxLayout()
-            row.setSpacing(6)
-            tag = QLabel(label, body)
-            tag.setFixedWidth(96)
-            row.addWidget(tag)
-            edit = QLineEdit(body)
-            edit.setObjectName("HistorySearchInput")
-            edit.setPlaceholderText(placeholder)
-            row.addWidget(edit, 1)
-            layout.addLayout(row)
-            return edit
-
-        self._overlay_hk_edit = _make_opt_hk_row("Overlay Mode:", "Optional (e.g. <ctrl>+<alt>+o)")
-        self._pause_hk_edit = _make_opt_hk_row("Play / Pause:", "Optional (e.g. <ctrl>+<alt>+p)")
-        self._nudge_back_hk_edit = _make_opt_hk_row("Nudge -0.5s:", "Optional (e.g. <ctrl>+<alt>+[)")
-        self._nudge_fwd_hk_edit = _make_opt_hk_row("Nudge +0.5s:", "Optional (e.g. <ctrl>+<alt>+])")
-
-        apply_hk_row = QHBoxLayout()
-        apply_hk_row.addStretch(1)
-        apply_hk_btn = QPushButton("Apply Hotkeys", body)
-        apply_hk_btn.setObjectName("ActionBtn")
-        apply_hk_btn.clicked.connect(self._on_apply_hotkeys)
-        apply_hk_row.addWidget(apply_hk_btn)
-        layout.addLayout(apply_hk_row)
-
-        # 3. Capture Duration
-        dur_header = QHBoxLayout()
-        dur_lbl = QLabel("Audio Capture Window", body)
-        dur_lbl.setObjectName("SettingSectionLabel")
-        dur_header.addWidget(dur_lbl)
-        dur_header.addStretch(1)
-        self._dur_val_lbl = QLabel("6.5s", body)
-        self._dur_val_lbl.setObjectName("SettingValueLabel")
-        dur_header.addWidget(self._dur_val_lbl)
-        layout.addLayout(dur_header)
-
-        # Slider uses integer tenths of a second: 40..120 -> 4.0s..12.0s (step 5 = 0.5s)
-        self._dur_slider = QSlider(Qt.Orientation.Horizontal, body)
-        self._dur_slider.setRange(40, 120)
-        self._dur_slider.setSingleStep(5)
-        self._dur_slider.setPageStep(10)
-        self._dur_slider.valueChanged.connect(self._on_duration_changed)
-        self._dur_slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._dur_slider.installEventFilter(self._no_wheel_filter)
-        layout.addWidget(self._dur_slider)
-
-        # 4. Smart Automation Toggles
-        auto_lbl = QLabel("Playback & Automation", body)
-        auto_lbl.setObjectName("SettingSectionLabel")
-        layout.addWidget(auto_lbl)
-
-        self._auto_spot_cb = QCheckBox("Auto-Spot Mode (re-identify next song automatically)", body)
-        self._auto_spot_cb.setObjectName("ThemeCheckBox")
-        self._auto_spot_cb.toggled.connect(self._on_auto_spot_toggled)
-        layout.addWidget(self._auto_spot_cb)
-
-        smtc_ok = is_smtc_available()
-        self._smtc_cb = QCheckBox(
-            "Auto-sync pause, seek & track skips with Windows Media (SMTC)", body
+        self._ov_transparent_cb = SettingToggleRow(
+            "Lyrics-Only Transparent Mode",
+            "Hide the overlay card so only floating lyrics appear over games",
+            checked=self._theme_config.lyrics_only_transparent,
+            parent=ov_card,
         )
-        self._smtc_cb.setObjectName("ThemeCheckBox")
-        self._smtc_cb.setEnabled(smtc_ok)
-        if not smtc_ok:
-            self._smtc_cb.setToolTip("Requires winrt-Windows.Media.Control on Windows")
-        self._smtc_cb.toggled.connect(self._on_smtc_toggled)
-        layout.addWidget(self._smtc_cb)
+        self._ov_transparent_cb.toggled.connect(self._on_overlay_transparent_toggled)
+        oc.addWidget(self._ov_transparent_cb)
 
-        # 4b. Per-Game Overlay Profiles
-        gp_lbl = QLabel("Game Overlay Profiles", body)
-        gp_lbl.setObjectName("SettingSectionLabel")
-        layout.addWidget(gp_lbl)
-
-        self._auto_game_overlay_cb = QCheckBox(
-            "Auto-activate Overlay Mode when a profiled game is active", body
+        self._auto_game_overlay_cb = SettingToggleRow(
+            "Auto-activate for profiled games",
+            "Snap to each game's saved overlay position when that game is focused",
+            parent=ov_card,
         )
-        self._auto_game_overlay_cb.setObjectName("ThemeCheckBox")
         self._auto_game_overlay_cb.toggled.connect(self._on_auto_game_overlay_toggled)
-        layout.addWidget(self._auto_game_overlay_cb)
+        oc.addWidget(self._auto_game_overlay_cb)
+
+        layout.addWidget(ov_card)
+
+        # Card 2: Game Profiles
+        gp_card = SettingsCard("Game Profiles", parent=body)
+        gc = gp_card.body_layout
 
         gp_hint = QLabel(
-            "Set a custom overlay spot per game. While a game is active, toggle Click-Through off and drag the overlay to save its position automatically.",
-            body,
+            "Tip: While a profiled game is running, turn Click-Through off and drag the overlay to auto-save its coordinates.",
+            gp_card,
         )
-        gp_hint.setObjectName("ThemeSubtleHint")
+        gp_hint.setObjectName("SettingHintLabel")
         gp_hint.setWordWrap(True)
-        layout.addWidget(gp_hint)
+        gc.addWidget(gp_hint)
 
         gp_add_row1 = QHBoxLayout()
         gp_add_row1.setSpacing(6)
-        self._gp_proc_combo = QComboBox(body)
-        self._gp_proc_combo.setObjectName("ThemeCombo")
+        self._gp_proc_combo = QComboBox(gp_card)
+        self._gp_proc_combo.setObjectName("SettingsCombo")
         self._gp_proc_combo.setEditable(True)
         self._gp_proc_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         if self._gp_proc_combo.lineEdit() is not None:
@@ -362,18 +387,19 @@ class SettingsPanel(QWidget):
         self._gp_proc_combo.installEventFilter(self._no_wheel_filter)
         gp_add_row1.addWidget(self._gp_proc_combo, 1)
 
-        gp_refresh_btn = QPushButton("↻", body)
-        gp_refresh_btn.setObjectName("ActionBtn")
-        gp_refresh_btn.setFixedWidth(30)
+        gp_refresh_btn = QPushButton("↻", gp_card)
+        gp_refresh_btn.setObjectName("HistoryMiniBtn")
+        gp_refresh_btn.setFixedSize(32, 30)
+        gp_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         gp_refresh_btn.setToolTip("Refresh running games & apps")
         gp_refresh_btn.clicked.connect(self._refresh_running_games_combo)
         gp_add_row1.addWidget(gp_refresh_btn)
-        layout.addLayout(gp_add_row1)
+        gc.addLayout(gp_add_row1)
 
         gp_add_row2 = QHBoxLayout()
-        gp_add_row2.setSpacing(6)
-        self._gp_pos_combo = QComboBox(body)
-        self._gp_pos_combo.setObjectName("ThemeCombo")
+        gp_add_row2.setSpacing(8)
+        self._gp_pos_combo = QComboBox(gp_card)
+        self._gp_pos_combo.setObjectName("SettingsCombo")
         for key, label in (
             ("current", "Current Overlay Pos"),
             ("top-center", "Top-Center"),
@@ -388,109 +414,215 @@ class SettingsPanel(QWidget):
         self._gp_pos_combo.installEventFilter(self._no_wheel_filter)
         gp_add_row2.addWidget(self._gp_pos_combo, 1)
 
-        self._gp_ghost_cb = QCheckBox("Ghost", body)
-        self._gp_ghost_cb.setObjectName("ThemeCheckBox")
-        self._gp_ghost_cb.setChecked(True)
+        ghost_lbl = QLabel("Ghost", gp_card)
+        ghost_lbl.setObjectName("SettingSectionLabel")
+        gp_add_row2.addWidget(ghost_lbl)
+
+        self._gp_ghost_cb = ToggleSwitch(checked=True, accent_hex=self._accent_hex, parent=gp_card)
         self._gp_ghost_cb.setToolTip("Auto-enable Click-Through Ghost Mode for this game")
         gp_add_row2.addWidget(self._gp_ghost_cb)
 
-        gp_add_btn = QPushButton("+ Add", body)
+        gp_add_btn = QPushButton("+ Add", gp_card)
         gp_add_btn.setObjectName("ActionBtn")
+        gp_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         gp_add_btn.clicked.connect(self._on_add_game_profile)
         gp_add_row2.addWidget(gp_add_btn)
-        layout.addLayout(gp_add_row2)
+        gc.addLayout(gp_add_row2)
 
-        self._gp_list_container = QWidget(body)
+        self._gp_list_container = QWidget(gp_card)
         self._gp_list_layout = QVBoxLayout(self._gp_list_container)
-        self._gp_list_layout.setContentsMargins(0, 2, 0, 2)
+        self._gp_list_layout.setContentsMargins(0, 2, 0, 0)
         self._gp_list_layout.setSpacing(6)
-        layout.addWidget(self._gp_list_container)
-        self._refresh_running_games_combo()
+        gc.addWidget(self._gp_list_container)
 
-        # 5. Windows Integration
-        win_lbl = QLabel("Windows Integration", body)
-        win_lbl.setObjectName("SettingSectionLabel")
-        layout.addWidget(win_lbl)
+        layout.addWidget(gp_card)
+        layout.addStretch(1)
 
-        self._startup_cb = QCheckBox("Launch LyricsLarper silently at Windows startup", body)
-        self._startup_cb.setObjectName("ThemeCheckBox")
-        self._startup_cb.setChecked(is_startup_enabled())
-        self._startup_cb.toggled.connect(self._on_startup_toggled)
-        layout.addWidget(self._startup_cb)
+    def _build_hotkeys_tab(self, body: QWidget, layout: QVBoxLayout) -> None:
+        # Card 1: Global Hotkeys (click-to-record + collapsible optional shortcuts)
+        hk_card = SettingsCard("Global Hotkeys", parent=body)
+        hc = hk_card.body_layout
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        hk_hint = QLabel("Click any shortcut to record a new key combo. Changes apply right away.", hk_card)
+        hk_hint.setObjectName("SettingHintLabel")
+        hk_hint.setWordWrap(True)
+        hc.addWidget(hk_hint)
 
-        shortcuts_btn = QPushButton("Install Start Menu & Desktop Shortcuts", body)
-        shortcuts_btn.setObjectName("ActionBtn")
-        shortcuts_btn.clicked.connect(self._on_install_shortcuts)
-        btn_row.addWidget(shortcuts_btn)
+        def _make_hk_row(
+            container_layout: QVBoxLayout,
+            parent_w: QWidget,
+            label: str,
+            allow_clear: bool = True,
+            placeholder: str = "Not set",
+        ) -> HotkeyCaptureButton:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            tag = QLabel(label, parent_w)
+            tag.setObjectName("SettingRowTitle")
+            tag.setFixedWidth(116)
+            row.addWidget(tag)
+            btn = HotkeyCaptureButton(allow_clear=allow_clear, placeholder=placeholder, parent=parent_w)
+            btn.hotkey_changed.connect(self._on_apply_hotkeys)
+            row.addWidget(btn, 1)
+            container_layout.addLayout(row)
+            return btn
 
-        open_data_btn = QPushButton("Open Data / Logs", body)
-        open_data_btn.setObjectName("ActionBtn")
-        open_data_btn.clicked.connect(self._on_open_data_dir)
-        btn_row.addWidget(open_data_btn)
+        self._identify_hk_edit = _make_hk_row(hc, hk_card, "Identify Song", allow_clear=False)
+        self._clickthrough_hk_edit = _make_hk_row(hc, hk_card, "Click-Through", allow_clear=True)
 
-        layout.addLayout(btn_row)
+        self._more_hk_btn = QPushButton("▸  More shortcuts (Overlay, Pause, Nudge)", hk_card)
+        self._more_hk_btn.setObjectName("CollapseToggleBtn")
+        self._more_hk_btn.setCheckable(True)
+        self._more_hk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._more_hk_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._more_hk_btn.toggled.connect(self._on_more_hotkeys_toggled)
+        hc.addWidget(self._more_hk_btn)
 
-        # 6. Updates & About
-        upd_header = QHBoxLayout()
-        upd_header.setSpacing(6)
-        upd_lbl = QLabel("Updates", body)
-        upd_lbl.setObjectName("SettingSectionLabel")
-        upd_header.addWidget(upd_lbl)
+        self._opt_hk_box = QWidget(hk_card)
+        opt_layout = QVBoxLayout(self._opt_hk_box)
+        opt_layout.setContentsMargins(0, 2, 0, 0)
+        opt_layout.setSpacing(8)
 
+        self._overlay_hk_edit = _make_hk_row(opt_layout, self._opt_hk_box, "Overlay Mode")
+        self._pause_hk_edit = _make_hk_row(opt_layout, self._opt_hk_box, "Play / Pause")
+        self._nudge_back_hk_edit = _make_hk_row(opt_layout, self._opt_hk_box, "Nudge -0.5s")
+        self._nudge_fwd_hk_edit = _make_hk_row(opt_layout, self._opt_hk_box, "Nudge +0.5s")
+
+        self._opt_hk_box.setVisible(False)
+        hc.addWidget(self._opt_hk_box)
+        layout.addWidget(hk_card)
+
+        # Card 2: Windows & Updates
         self._ver_badge = QLabel(f"v{APP_VERSION}", body)
         self._ver_badge.setObjectName("HistorySourceBadge")
-        upd_header.addWidget(self._ver_badge)
-        upd_header.addStretch(1)
-        layout.addLayout(upd_header)
+        sys_card = SettingsCard("Windows & Updates", badge=self._ver_badge, parent=body)
+        yc = sys_card.body_layout
+
+        self._startup_cb = SettingToggleRow(
+            "Launch at Windows startup",
+            "Start silently in the System Tray when you sign in",
+            checked=is_startup_enabled(),
+            parent=sys_card,
+        )
+        self._startup_cb.toggled.connect(self._on_startup_toggled)
+        yc.addWidget(self._startup_cb)
+
+        win_row = QHBoxLayout()
+        win_row.setSpacing(6)
+        shortcuts_btn = QPushButton("Install Shortcuts", sys_card)
+        shortcuts_btn.setObjectName("ActionBtn")
+        shortcuts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        shortcuts_btn.setToolTip("Create Start Menu & Desktop shortcuts")
+        shortcuts_btn.clicked.connect(self._on_install_shortcuts)
+        win_row.addWidget(shortcuts_btn, 1)
+
+        open_data_btn = QPushButton("Data && Logs", sys_card)
+        open_data_btn.setObjectName("ActionBtn")
+        open_data_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_data_btn.clicked.connect(self._on_open_data_dir)
+        win_row.addWidget(open_data_btn, 1)
+        yc.addLayout(win_row)
 
         upd_btn_row = QHBoxLayout()
-        upd_btn_row.setSpacing(8)
+        upd_btn_row.setSpacing(6)
 
-        self._check_upd_btn = QPushButton("Check for Updates", body)
+        self._check_upd_btn = QPushButton("Check Updates", sys_card)
         self._check_upd_btn.setObjectName("ActionBtn")
         self._check_upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._check_upd_btn.clicked.connect(self.trigger_update_check)
-        upd_btn_row.addWidget(self._check_upd_btn)
+        upd_btn_row.addWidget(self._check_upd_btn, 1)
 
-        self._install_upd_btn = QPushButton("Install Update", body)
+        self._install_upd_btn = QPushButton("Install Update", sys_card)
         self._install_upd_btn.setObjectName("IdentifyBtn")
         self._install_upd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._install_upd_btn.setVisible(False)
         self._install_upd_btn.clicked.connect(self._on_install_update)
-        upd_btn_row.addWidget(self._install_upd_btn)
+        upd_btn_row.addWidget(self._install_upd_btn, 1)
 
-        self._github_btn = QPushButton("GitHub", body)
+        self._github_btn = QPushButton("GitHub", sys_card)
         self._github_btn.setObjectName("ActionBtn")
         self._github_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._github_btn.setToolTip(GITHUB_URL)
         self._github_btn.clicked.connect(self._on_open_github)
         upd_btn_row.addWidget(self._github_btn)
+        yc.addLayout(upd_btn_row)
 
-        upd_btn_row.addStretch(1)
-        layout.addLayout(upd_btn_row)
-
-        self._upd_status_lbl = QLabel("", body)
+        self._upd_status_lbl = QLabel("", sys_card)
         self._upd_status_lbl.setObjectName("SettingHintLabel")
         self._upd_status_lbl.setWordWrap(True)
         self._upd_status_lbl.setVisible(False)
-        layout.addWidget(self._upd_status_lbl)
+        yc.addWidget(self._upd_status_lbl)
 
-        self._upd_bar = QProgressBar(body)
+        self._upd_bar = QProgressBar(sys_card)
         self._upd_bar.setObjectName("ModelDownloadBar")
         self._upd_bar.setRange(0, 100)
         self._upd_bar.setValue(0)
         self._upd_bar.setTextVisible(False)
         self._upd_bar.setVisible(False)
-        layout.addWidget(self._upd_bar)
+        yc.addWidget(self._upd_bar)
 
+        layout.addWidget(sys_card)
         layout.addStretch(1)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
 
-        self.set_settings(self._settings)
+    # ------------------------------------------------------------------
+    # Tab Selection & Theme Sync
+    # ------------------------------------------------------------------
+
+    def select_tab(self, index: int) -> None:
+        clamped = max(0, min(self._tab_stack.count() - 1, int(index)))
+        self._tabs.set_current_index(clamped)
+        self._on_tab_changed(clamped)
+
+    def _on_tab_changed(self, index: int) -> None:
+        self._tab_stack.setCurrentIndex(index)
+        self._reset_theme_btn.setVisible(index == self.TAB_APPEARANCE)
+        if index == self.TAB_OVERLAY and not self._games_populated:
+            self._games_populated = True
+            self._refresh_running_games_combo()
+
+    def set_theme_config(self, config: ThemeConfig) -> None:
+        cfg = config.normalized()
+        self._theme_config = cfg
+        self.set_accent_color(cfg.accent_color)
+        self.theme_panel.set_config(cfg)
+        self._ov_transparent_cb.blockSignals(True)
+        self._ov_transparent_cb.setChecked(cfg.lyrics_only_transparent)
+        self._ov_transparent_cb.blockSignals(False)
+
+    def set_accent_color(self, hex_color: str) -> None:
+        self._accent_hex = hex_color
+        self.theme_panel.set_accent_color(hex_color)
+        for row in self._toggle_rows:
+            row.set_accent_color(hex_color)
+        for sw in self._toggle_switches:
+            sw.set_accent_color(hex_color)
+        for sw in self._gp_list_container.findChildren(ToggleSwitch):
+            sw.set_accent_color(hex_color)
+
+    def _on_embedded_theme_changed(self, config: ThemeConfig) -> None:
+        cfg = config.normalized()
+        self._theme_config = cfg
+        self._ov_transparent_cb.blockSignals(True)
+        self._ov_transparent_cb.setChecked(cfg.lyrics_only_transparent)
+        self._ov_transparent_cb.blockSignals(False)
+        self.theme_changed.emit(cfg)
+
+    def _on_overlay_transparent_toggled(self, checked: bool) -> None:
+        cfg = ThemeConfig.from_dict(self._theme_config.to_dict())
+        cfg.lyrics_only_transparent = bool(checked)
+        self._theme_config = cfg
+        self.theme_panel.set_config(cfg)
+        self.theme_changed.emit(cfg)
+
+    def _on_more_hotkeys_toggled(self, checked: bool) -> None:
+        self._opt_hk_box.setVisible(bool(checked))
+        arrow = "▾" if checked else "▸"
+        self._more_hk_btn.setText(f"{arrow}  More shortcuts (Overlay, Pause, Nudge)")
+
+    # ------------------------------------------------------------------
+    # Settings Load / Save
+    # ------------------------------------------------------------------
 
     def set_settings(self, settings: AppSettings) -> None:
         self._settings = settings.normalized()
@@ -498,6 +630,9 @@ class SettingsPanel(QWidget):
         self._vocal_cb.blockSignals(True)
         self._vocal_cb.setChecked(self._settings.vocal_fallback_enabled)
         self._vocal_cb.blockSignals(False)
+        self._ai_details_widget.setVisible(
+            self._settings.vocal_fallback_enabled and is_whisper_available()
+        )
 
         self._model_combo.blockSignals(True)
         idx = self._model_combo.findData(self._settings.vocal_model_size)
@@ -511,6 +646,17 @@ class SettingsPanel(QWidget):
         self._pause_hk_edit.setText(self._settings.pause_hotkey)
         self._nudge_back_hk_edit.setText(self._settings.nudge_back_hotkey)
         self._nudge_fwd_hk_edit.setText(self._settings.nudge_fwd_hotkey)
+
+        has_optional = any(
+            (
+                self._settings.overlay_hotkey,
+                self._settings.pause_hotkey,
+                self._settings.nudge_back_hotkey,
+                self._settings.nudge_fwd_hotkey,
+            )
+        )
+        if has_optional and not self._more_hk_btn.isChecked():
+            self._more_hk_btn.setChecked(True)
 
         tenths = int(round(self._settings.capture_duration * 10))
         self._dur_slider.blockSignals(True)
@@ -537,12 +683,12 @@ class SettingsPanel(QWidget):
             self._dl_model_btn.setVisible(False)
             return
         if not self._settings.vocal_fallback_enabled:
-            self._ai_badge.setText("Disabled")
+            self._ai_badge.setText("Off")
             self._dl_model_btn.setVisible(False)
             return
         downloading = self._dl_worker is not None and self._dl_worker.isRunning()
         if downloading:
-            self._ai_badge.setText("Downloading...")
+            self._ai_badge.setText("Downloading…")
             self._dl_model_btn.setVisible(False)
             return
         if is_model_downloaded(self._settings.vocal_model_size):
@@ -554,6 +700,7 @@ class SettingsPanel(QWidget):
 
     def _on_vocal_toggled(self, checked: bool) -> None:
         self._settings.vocal_fallback_enabled = bool(checked)
+        self._ai_details_widget.setVisible(bool(checked) and is_whisper_available())
         self._update_ai_badge()
         self.settings_changed.emit(self._settings.normalized())
 
@@ -573,7 +720,7 @@ class SettingsPanel(QWidget):
         self._dl_bar.setValue(0)
         self._dl_status_lbl.setText(f"Downloading Vocal AI ({size})... 0%")
         self._dl_box.setVisible(True)
-        self._ai_badge.setText("Downloading...")
+        self._ai_badge.setText("Downloading…")
 
         worker = _ModelDownloadWorker(size, parent=self)
         worker.progress_changed.connect(self._on_download_progress)
@@ -604,7 +751,7 @@ class SettingsPanel(QWidget):
         self._model_combo.setEnabled(is_whisper_available())
         self._update_ai_badge()
 
-    def _on_apply_hotkeys(self) -> None:
+    def _on_apply_hotkeys(self, _changed_value: str = "") -> None:
         id_hk = self._identify_hk_edit.text().strip()
         ct_hk = self._clickthrough_hk_edit.text().strip()
         ov_hk = self._overlay_hk_edit.text().strip()
@@ -633,7 +780,6 @@ class SettingsPanel(QWidget):
         self.settings_changed.emit(self._settings.normalized())
 
     def _on_duration_changed(self, value: int) -> None:
-        # Snap to 0.5s increments for clean values
         snapped = round(value / 5) * 5
         sec = snapped / 10.0
         self._settings.capture_duration = sec
@@ -733,7 +879,7 @@ class SettingsPanel(QWidget):
         profiles = self._settings.get_game_profiles()
         if not profiles:
             empty = QLabel("No game profiles yet.", self._gp_list_container)
-            empty.setObjectName("ThemeSubtleHint")
+            empty.setObjectName("SettingHintLabel")
             self._gp_list_layout.addWidget(empty)
             return
 
@@ -745,23 +891,24 @@ class SettingsPanel(QWidget):
             row.setSpacing(6)
 
             meta = QLabel(
-                f"<b>{prof.label}</b>  <span style='color:rgba(255,255,255,0.55);'>"
+                f"<b>{prof.label}</b><br>"
+                f"<span style='color:rgba(148,163,184,0.85);font-size:10px;'>"
                 f"{prof.process_name} • ({prof.overlay_x}, {prof.overlay_y})</span>",
                 card,
             )
             meta.setTextFormat(Qt.TextFormat.RichText)
             row.addWidget(meta, 1)
 
-            ghost_cb = QCheckBox("Ghost", card)
-            ghost_cb.setObjectName("ThemeCheckBox")
-            ghost_cb.setChecked(prof.click_through)
-            ghost_cb.toggled.connect(
+            ghost_sw = ToggleSwitch(checked=prof.click_through, accent_hex=self._accent_hex, parent=card)
+            ghost_sw.setToolTip("Click-Through Ghost Mode for this game")
+            ghost_sw.toggled.connect(
                 lambda checked, pname=prof.process_name: self._on_toggle_profile_ghost(pname, checked)
             )
-            row.addWidget(ghost_cb)
+            row.addWidget(ghost_sw)
 
             snap_btn = QPushButton("Set Pos", card)
-            snap_btn.setObjectName("ActionBtn")
+            snap_btn.setObjectName("HistoryMiniBtn")
+            snap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             snap_btn.setToolTip("Save current Overlay position to this game")
             snap_btn.clicked.connect(
                 lambda _=False, pname=prof.process_name: self._on_snap_profile_pos(pname)
@@ -769,8 +916,9 @@ class SettingsPanel(QWidget):
             row.addWidget(snap_btn)
 
             del_btn = QPushButton("×", card)
-            del_btn.setObjectName("ActionBtn")
-            del_btn.setFixedWidth(26)
+            del_btn.setObjectName("HistoryDeleteBtn")
+            del_btn.setFixedWidth(24)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             del_btn.setToolTip("Remove game profile")
             del_btn.clicked.connect(
                 lambda _=False, pname=prof.process_name: self._on_delete_game_profile(pname)
@@ -844,11 +992,7 @@ class SettingsPanel(QWidget):
             self.status_message.emit(str(data_dir))
 
     def trigger_update_check(self, silent: bool = False) -> None:
-        """Start a non-blocking GitHub Releases update check.
-
-        When ``silent=True`` (used once on startup), errors and 'up to date' results do not
-        interrupt the status bar — only an actual newer release lights up the Settings badge.
-        """
+        """Start a non-blocking GitHub Releases update check."""
         if (
             (self._upd_check_worker is not None and self._upd_check_worker.isRunning())
             or (self._upd_install_worker is not None and self._upd_install_worker.isRunning())
@@ -909,7 +1053,7 @@ class SettingsPanel(QWidget):
     def _on_update_check_done(self) -> None:
         self._upd_check_worker = None
         self._check_upd_btn.setEnabled(True)
-        self._check_upd_btn.setText("Check for Updates")
+        self._check_upd_btn.setText("Check Updates")
 
     def _on_install_update(self) -> None:
         if self._pending_update is None:
