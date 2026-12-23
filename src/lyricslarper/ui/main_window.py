@@ -125,6 +125,7 @@ from ..theme import (
     build_dynamic_theme_qss,
     hex_to_rgb,
     normalize_font_family,
+    normalize_hex_color,
 )
 from .history_panel import HistoryPanel
 from .icons import IconButton, render_vector_icon
@@ -310,6 +311,7 @@ class OverlayLyricsCanvas(QWidget):
         self._next_text: str = ""
         self._base_font_size: int = 19
         self._font_family: str = ""
+        self._text_color_hex: str = "#FFFFFF"
         self._transparent_mode: bool = False
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -327,6 +329,12 @@ class OverlayLyricsCanvas(QWidget):
         cleaned = normalize_font_family(font_family)
         if cleaned != self._font_family:
             self._font_family = cleaned
+            self.update()
+
+    def set_text_color(self, hex_color: str) -> None:
+        cleaned = normalize_hex_color(hex_color, "#FFFFFF")
+        if cleaned != self._text_color_hex:
+            self._text_color_hex = cleaned
             self.update()
 
     def set_transparent_mode(self, enabled: bool) -> None:
@@ -394,15 +402,19 @@ class OverlayLyricsCanvas(QWidget):
         total_h = cur_draw_h + gap + next_h
         top_y = max(0, (h - total_h) // 2)
 
-        # Draw active lyric line (with crisp dark outline/drop shadow in transparent mode)
+        tr, tg, tb = hex_to_rgb(self._text_color_hex)
+        luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
+        sr, sg, sb = (255, 255, 255) if luma < 65.0 else (0, 0, 0)
+
+        # Draw active lyric line (with crisp contrasting outline/drop shadow in transparent mode)
         painter.setFont(cur_font)
         cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
         cur_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
         if self._transparent_mode:
-            painter.setPen(QColor(0, 0, 0, 220))
+            painter.setPen(QColor(sr, sg, sb, 220))
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2)):
                 painter.drawText(cur_rect.translated(dx, dy), cur_flags, self._current_text)
-        painter.setPen(QColor(255, 255, 255, 255 if self._transparent_mode else 250))
+        painter.setPen(QColor(tr, tg, tb, 255 if self._transparent_mode else 250))
         painter.drawText(cur_rect, cur_flags, self._current_text)
 
         # Draw upcoming lyric line (elided cleanly to 1 line so it never overflows)
@@ -412,10 +424,10 @@ class OverlayLyricsCanvas(QWidget):
             nxt_rect = QRect(pad_x, top_y + cur_draw_h + gap, avail_w, next_h)
             nxt_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             if self._transparent_mode:
-                painter.setPen(QColor(0, 0, 0, 200))
+                painter.setPen(QColor(sr, sg, sb, 200))
                 for dx, dy in ((-1, 0), (1, 0), (0, 1), (0, 2)):
                     painter.drawText(nxt_rect.translated(dx, dy), nxt_flags, elided_next)
-            painter.setPen(QColor(241, 245, 249, 220) if self._transparent_mode else QColor(203, 213, 225, 165))
+            painter.setPen(QColor(tr, tg, tb, 215 if self._transparent_mode else 165))
             painter.drawText(nxt_rect, nxt_flags, elided_next)
 
 
@@ -2918,6 +2930,7 @@ class MainWindow(QWidget):
             cfg.accent_color,
             cfg.lyric_font_size,
             font_family=cfg.lyric_font_family,
+            text_color_hex=cfg.lyric_text_color,
             transparent_mode=cfg.lyrics_only_transparent,
         )
         self._theme_panel.set_config(cfg)
@@ -2933,6 +2946,7 @@ class MainWindow(QWidget):
         self._animate_ambient_to(c1, c2)
         self._overlay_canvas.set_base_font_size(cfg.lyric_font_size)
         self._overlay_canvas.set_font_family(cfg.lyric_font_family)
+        self._overlay_canvas.set_text_color(cfg.lyric_text_color)
         self._overlay_canvas.set_transparent_mode(cfg.lyrics_only_transparent)
         if self._overlay_mode:
             if self._lyrics_widget.has_synced_lyrics:

@@ -108,6 +108,7 @@ class TestThemeStoreAndConfig:
         assert default_cfg.background_opacity == 90
         assert default_cfg.lyric_font_size == 19
         assert default_cfg.lyric_font_family == ""
+        assert default_cfg.lyric_text_color == "#FFFFFF"
         assert default_cfg.lyrics_only_transparent is False
 
         custom = ThemeConfig(
@@ -117,6 +118,7 @@ class TestThemeStoreAndConfig:
             dynamic_cover_tint=False,
             lyric_font_size=10,  # should clamp to 15
             lyric_font_family="Georgia",
+            lyric_text_color="#fde047",
             lyrics_only_transparent=True,
         )
         store.save(custom)
@@ -127,6 +129,7 @@ class TestThemeStoreAndConfig:
         assert reloaded.dynamic_cover_tint is False
         assert reloaded.lyric_font_size == 15
         assert reloaded.lyric_font_family == "Georgia"
+        assert reloaded.lyric_text_color == "#FDE047"
         assert reloaded.lyrics_only_transparent is True
 
     def test_invalid_preset_and_hex_fallback(self) -> None:
@@ -151,16 +154,19 @@ class TestThemeStoreAndConfig:
             accent_color="#F472B6",
             lyric_font_size=22,
             lyric_font_family="Cascadia Code",
+            lyric_text_color="#FDE047",
             lyrics_only_transparent=True,
         )
         qss = build_dynamic_theme_qss(cfg)
         assert "rgba(244, 114, 182" in qss
         assert "font-size: 18px;" in qss
         assert 'font-family: "Cascadia Code";' in qss
+        assert "rgba(253, 224, 71, 0.92)" in qss
 
     def test_font_family_sanitization_and_legacy_json(self) -> None:
         assert normalize_font_family('  "Consolas"; color: red; {} ') == "Consolas color: red"
         assert normalize_font_family("") == ""
         legacy = ThemeConfig.from_dict({"preset": "frost", "background_opacity": 80})
         assert legacy.lyric_font_family == ""
+        assert legacy.lyric_text_color == "#FFFFFF"
         assert legacy.lyrics_only_transparent is False

@@ -92,6 +92,17 @@ ACCENT_SWATCHES: list[str] = [
     "#F87171",  # Crimson
 ]
 
+LYRIC_COLOR_SWATCHES: list[str] = [
+    "#FFFFFF",  # Pure White
+    "#FDE047",  # Warm Yellow
+    "#38BDF8",  # Sky Cyan
+    "#A78BFA",  # Soft Violet
+    "#34D399",  # Mint Green
+    "#FB923C",  # Coral Orange
+    "#F472B6",  # Neon Pink
+    "#111827",  # Charcoal Dark
+]
+
 
 def normalize_hex_color(value: str, fallback: str = "#38BDF8") -> str:
     cleaned = (value or "").strip()
@@ -127,6 +138,7 @@ class ThemeConfig:
     dynamic_cover_tint: bool = True
     lyric_font_size: int = 19
     lyric_font_family: str = ""
+    lyric_text_color: str = "#FFFFFF"
     lyrics_only_transparent: bool = False
 
     def normalized(self) -> "ThemeConfig":
@@ -139,6 +151,7 @@ class ThemeConfig:
             dynamic_cover_tint=bool(self.dynamic_cover_tint),
             lyric_font_size=max(15, min(26, int(self.lyric_font_size))),
             lyric_font_family=normalize_font_family(self.lyric_font_family),
+            lyric_text_color=normalize_hex_color(self.lyric_text_color, "#FFFFFF"),
             lyrics_only_transparent=bool(self.lyrics_only_transparent),
         )
 
@@ -172,6 +185,7 @@ class ThemeConfig:
             dynamic_cover_tint=bool(data.get("dynamic_cover_tint", True)),
             lyric_font_size=font_size,
             lyric_font_family=normalize_font_family(str(data.get("lyric_font_family") or "")),
+            lyric_text_color=normalize_hex_color(str(data.get("lyric_text_color") or "#FFFFFF"), "#FFFFFF"),
             lyrics_only_transparent=bool(data.get("lyrics_only_transparent", False)),
         ).normalized()
 
@@ -180,6 +194,7 @@ def build_dynamic_theme_qss(config: ThemeConfig) -> str:
     """Generate dynamic QSS rules applying the chosen accent color and lyric sizing."""
     cfg = config.normalized()
     r, g, b = hex_to_rgb(cfg.accent_color)
+    tr, tg, tb = hex_to_rgb(cfg.lyric_text_color)
     plain_font_rule = (
         f'    font-family: "{cfg.lyric_font_family}";\n' if cfg.lyric_font_family else ""
     )
@@ -200,6 +215,7 @@ QPushButton#OffsetBadgeBtn {{
 }}
 
 QPlainTextEdit#PlainLyricsView {{
+    color: rgba({tr}, {tg}, {tb}, 0.92);
     selection-background-color: rgba({r}, {g}, {b}, 0.35);
     font-size: {max(12, cfg.lyric_font_size - 4)}px;
 {plain_font_rule}}}

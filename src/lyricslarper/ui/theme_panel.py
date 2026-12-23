@@ -21,7 +21,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..theme import ACCENT_SWATCHES, THEME_PRESETS, ThemeConfig, normalize_font_family
+from ..theme import (
+    ACCENT_SWATCHES,
+    LYRIC_COLOR_SWATCHES,
+    THEME_PRESETS,
+    ThemeConfig,
+    normalize_font_family,
+)
 
 _CURATED_LYRIC_FONTS: tuple[str, ...] = (
     "Segoe UI",
@@ -75,6 +81,7 @@ class ThemePanel(QWidget):
         self._no_wheel_filter = _IgnoreWheelFilter(self)
         self._preset_buttons: dict[str, QPushButton] = {}
         self._swatch_buttons: dict[str, QPushButton] = {}
+        self._lyric_color_buttons: dict[str, QPushButton] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
@@ -259,6 +266,49 @@ class ThemePanel(QWidget):
         self._font_preview_lbl.setWordWrap(True)
         layout.addWidget(self._font_preview_lbl)
 
+        # 5b. Lyrics font color swatches + custom picker
+        fc_lbl = QLabel("Lyrics Font Color", body)
+        fc_lbl.setObjectName("SettingSectionLabel")
+        layout.addWidget(fc_lbl)
+
+        lyric_color_row = QHBoxLayout()
+        lyric_color_row.setContentsMargins(0, 0, 0, 0)
+        lyric_color_row.setSpacing(6)
+
+        for hex_color in LYRIC_COLOR_SWATCHES:
+            sw = QPushButton("", body)
+            sw.setFixedSize(24, 24)
+            sw.setCheckable(True)
+            sw.setToolTip(hex_color)
+            checked_border = "#38BDF8" if hex_color.upper() == "#FFFFFF" else "#FFFFFF"
+            sw.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {hex_color};
+                    border: 2px solid rgba(255, 255, 255, 0.24);
+                    border-radius: 12px;
+                }}
+                QPushButton:hover {{
+                    border-color: {checked_border};
+                }}
+                QPushButton:checked {{
+                    border: 2px solid {checked_border};
+                }}
+                """
+            )
+            sw.clicked.connect(lambda _checked, c=hex_color: self._select_lyric_color(c))
+            self._lyric_color_buttons[hex_color.upper()] = sw
+            lyric_color_row.addWidget(sw)
+
+        lyric_color_row.addStretch(1)
+
+        self._custom_lyric_color_btn = QPushButton("Custom...", body)
+        self._custom_lyric_color_btn.setObjectName("ActionBtn")
+        self._custom_lyric_color_btn.clicked.connect(self._pick_custom_lyric_color)
+        lyric_color_row.addWidget(self._custom_lyric_color_btn)
+
+        layout.addLayout(lyric_color_row)
+
         # 6. Lyric font size slider
         fs_header = QHBoxLayout()
         fs_lbl = QLabel("Lyrics Font Size", body)
@@ -319,6 +369,12 @@ class ThemePanel(QWidget):
         self._font_combo.setCurrentIndex(max(0, idx))
         self._font_combo.blockSignals(False)
 
+        active_lyric_hex = self._config.lyric_text_color.upper()
+        for hex_color, sw in self._lyric_color_buttons.items():
+            sw.blockSignals(True)
+            sw.setChecked(hex_color == active_lyric_hex)
+            sw.blockSignals(False)
+
         self._font_slider.blockSignals(True)
         self._font_slider.setValue(self._config.lyric_font_size)
         self._font_slider.blockSignals(False)
@@ -372,10 +428,11 @@ class ThemePanel(QWidget):
         fam = self._config.lyric_font_family
         font_rule = f'font-family: "{fam}";' if fam else ""
         preview_px = max(14, min(22, self._config.lyric_font_size))
+        color_hex = self._config.lyric_text_color
         self._font_preview_lbl.setStyleSheet(
             f"""
             QLabel {{
-                color: rgba(248, 250, 252, 0.94);
+                color: {color_hex};
                 {font_rule}
                 font-size: {preview_px}px;
                 font-weight: 700;
@@ -407,6 +464,17 @@ class ThemePanel(QWidget):
         chosen = QColorDialog.getColor(initial, self, "Choose Accent Color")
         if chosen.isValid():
             self._config.accent_color = chosen.name().upper()
+            self._emit_updated()
+
+    def _select_lyric_color(self, hex_color: str) -> None:
+        self._config.lyric_text_color = hex_color.upper()
+        self._emit_updated()
+
+    def _pick_custom_lyric_color(self) -> None:
+        initial = QColor(self._config.lyric_text_color)
+        chosen = QColorDialog.getColor(initial, self, "Choose Lyrics Font Color")
+        if chosen.isValid():
+            self._config.lyric_text_color = chosen.name().upper()
             self._emit_updated()
 
     def _on_transparent_toggled(self, checked: bool) -> None:
