@@ -1113,10 +1113,6 @@ class MainWindow(QWidget):
         self._theme_save_timer.setSingleShot(True)
         self._theme_save_timer.setInterval(300)
         self._theme_save_timer.timeout.connect(self._flush_theme_save)
-        self._resize_scale_timer = QTimer(self)
-        self._resize_scale_timer.setSingleShot(True)
-        self._resize_scale_timer.setInterval(180)
-        self._resize_scale_timer.timeout.connect(self._apply_responsive_layout)
         self._click_through = False
         self._always_on_top = False
         self._pre_overlay_size = (460, 600)
@@ -2051,25 +2047,19 @@ class MainWindow(QWidget):
         self._apply_responsive_layout()
         self._update_sync_timer_interval()
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        # Never re-parse QSS or restyle widgets mid-drag; wait until resizing settles
-        if hasattr(self, "_resize_scale_timer"):
-            self._resize_scale_timer.start()
-
     def _apply_responsive_layout(self) -> None:
-        """Scale fonts/controls proportionally and center wide/fullscreen views after resize settles."""
+        """Apply enlarged typography and centered column ONLY when maximized (zero drag glitches)."""
         if not hasattr(self, "_full_body_layout"):
             return
-        new_scale = 1.0 if self._overlay_mode else compute_ui_scale(self.width(), self.height())
+        maximized_full = self.isMaximized() and not self._overlay_mode
+        new_scale = compute_ui_scale(self.width(), self.height()) if maximized_full else 1.0
 
-        # Center content column gracefully when the window is wide / maximized
-        if self._overlay_mode:
-            side_pad = 0
-        else:
+        if maximized_full:
             max_col = int(round(760 * new_scale))
             avail_w = max(0, self.width() - 32)
             side_pad = max(0, (avail_w - max_col) // 2) if avail_w > max_col + 40 else 0
+        else:
+            side_pad = 0
 
         if side_pad != self._content_side_pad:
             self._content_side_pad = side_pad
@@ -2094,9 +2084,7 @@ class MainWindow(QWidget):
                 self._max_btn.set_icon_name("restore" if self.isMaximized() else "maximize")
             self._update_maximized_margins()
             self._update_sync_timer_interval()
-            if hasattr(self, "_resize_scale_timer"):
-                self._resize_scale_timer.stop()
-                QTimer.singleShot(0, self._apply_responsive_layout)
+            self._apply_responsive_layout()
             self.update()
         elif event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
             self._clear_all_stale_hovers()
@@ -2769,7 +2757,6 @@ class MainWindow(QWidget):
             app.quit()
 
     def _shutdown_resources(self) -> None:
-        self._resize_scale_timer.stop()
         if self._theme_save_timer.isActive():
             self._theme_save_timer.stop()
             self._flush_theme_save()
