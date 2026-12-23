@@ -51,7 +51,15 @@ class ToggleSwitch(QAbstractButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def sizeHint(self) -> QSize:
-        return QSize(38, 20)
+        return self.minimumSize()
+
+    def set_ui_scale(self, scale: float) -> None:
+        s = max(1.0, min(1.5, float(scale)))
+        w = int(round(38 * (1.0 + (s - 1.0) * 0.55)))
+        h = int(round(20 * (1.0 + (s - 1.0) * 0.55)))
+        if self.width() != w or self.height() != h:
+            self.setFixedSize(w, h)
+            self.update()
 
     def set_accent_color(self, hex_color: str) -> None:
         if hex_color != self._accent_hex:
@@ -155,6 +163,9 @@ class SettingToggleRow(QWidget):
 
     def set_accent_color(self, hex_color: str) -> None:
         self.switch.set_accent_color(hex_color)
+
+    def set_ui_scale(self, scale: float) -> None:
+        self.switch.set_ui_scale(scale)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if (
@@ -358,6 +369,10 @@ class HotkeyCaptureButton(QWidget):
         self._value = (value or "").strip()
         self._recording = False
         self._refresh_display()
+
+    def set_ui_scale(self, scale: float) -> None:
+        s = max(1.0, min(1.6, float(scale)))
+        self._clear_btn.setFixedSize(int(round(26 * s)), int(round(28 * s)))
 
     def _refresh_display(self) -> None:
         self._btn.setProperty("recording", "true" if self._recording else "false")

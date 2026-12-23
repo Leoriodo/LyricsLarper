@@ -190,14 +190,141 @@ class ThemeConfig:
         ).normalized()
 
 
-def build_dynamic_theme_qss(config: ThemeConfig) -> str:
-    """Generate dynamic QSS rules applying the chosen accent color and lyric sizing."""
+def compute_ui_scale(width: int, height: int) -> float:
+    """Compute a smooth, quantized UI scale factor (1.00..1.55) from window size."""
+    raw = min(max(1, int(width)) / 500.0, max(1, int(height)) / 620.0)
+    clamped = max(1.0, min(1.55, raw))
+    return round(clamped * 20.0) / 20.0
+
+
+def build_dynamic_theme_qss(config: ThemeConfig, ui_scale: float = 1.0) -> str:
+    """Generate dynamic QSS rules applying the chosen accent color, lyric sizing, and responsive scale."""
     cfg = config.normalized()
+    scale = max(1.0, min(1.6, float(ui_scale)))
     r, g, b = hex_to_rgb(cfg.accent_color)
     tr, tg, tb = hex_to_rgb(cfg.lyric_text_color)
     plain_font_rule = (
         f'    font-family: "{cfg.lyric_font_family}";\n' if cfg.lyric_font_family else ""
     )
+
+    def sp(px: float) -> int:
+        return max(1, int(round(px * scale)))
+
+    scaled_block = ""
+    if scale > 1.01:
+        btn_h = sp(34)
+        scaled_block = f"""
+QWidget {{
+    font-size: {sp(13)}px;
+}}
+
+#AppTitle {{
+    font-size: {sp(13)}px;
+}}
+
+QPushButton#SourcePillBtn {{
+    font-size: {sp(11)}px;
+    padding: {sp(4)}px {sp(10)}px;
+    border-radius: {sp(12)}px;
+}}
+
+#TrackTitle {{
+    font-size: {sp(16)}px;
+}}
+
+#TrackArtist {{
+    font-size: {sp(13)}px;
+}}
+
+#TrackAlbum {{
+    font-size: {sp(11)}px;
+}}
+
+QPushButton#IdentifyBtn, QPushButton#CancelBtn {{
+    font-size: {sp(12)}px;
+    min-height: {btn_h}px;
+    max-height: {btn_h}px;
+    border-radius: {btn_h // 2}px;
+    padding: 0px {sp(15)}px;
+}}
+
+#TimerLabel {{
+    font-size: {sp(12)}px;
+}}
+
+#StatusLabel {{
+    font-size: {sp(11)}px;
+}}
+
+QPushButton#NudgeBtn, QPushButton#OffsetBadgeBtn {{
+    font-size: {sp(11)}px;
+    padding: {sp(4)}px {sp(8)}px;
+}}
+
+#PanelHeading {{
+    font-size: {sp(16)}px;
+}}
+
+#SettingsCardTitle {{
+    font-size: {sp(10.5)}px;
+}}
+
+#SettingSectionLabel, #SettingValueLabel, #SettingRowTitle {{
+    font-size: {sp(12.5)}px;
+}}
+
+#SettingRowSub, #SettingHintLabel {{
+    font-size: {sp(11)}px;
+}}
+
+QPushButton#SegmentedTabBtn {{
+    font-size: {sp(12.5)}px;
+    padding: {sp(7)}px {sp(10)}px;
+}}
+
+QPushButton#ActionBtn {{
+    font-size: {sp(12)}px;
+    padding: {sp(7)}px {sp(14)}px;
+    border-radius: {sp(13)}px;
+}}
+
+QPushButton#HistoryMiniBtn {{
+    font-size: {sp(11.5)}px;
+    padding: {sp(5)}px {sp(11)}px;
+}}
+
+QComboBox#SettingsCombo, QLineEdit#HistorySearchInput {{
+    font-size: {sp(12)}px;
+    padding: {sp(7)}px {sp(12)}px;
+}}
+
+QPushButton#HotkeyCaptureBtn {{
+    font-size: {sp(11.5)}px;
+    padding: {sp(6)}px {sp(12)}px;
+}}
+
+QPushButton#CollapseToggleBtn {{
+    font-size: {sp(11.5)}px;
+    padding: {sp(5)}px {sp(8)}px;
+}}
+
+#HistoryItemTitle {{
+    font-size: {sp(13.5)}px;
+}}
+
+#HistoryItemMeta {{
+    font-size: {sp(12)}px;
+}}
+
+#HistoryItemTime {{
+    font-size: {sp(11)}px;
+}}
+
+#HistorySourceBadge {{
+    font-size: {sp(10.5)}px;
+    padding: {sp(3)}px {sp(9)}px;
+}}
+"""
 
     return f"""
 QPushButton#IdentifyBtn {{
@@ -217,7 +344,7 @@ QPushButton#OffsetBadgeBtn {{
 QPlainTextEdit#PlainLyricsView {{
     color: rgba({tr}, {tg}, {tb}, 0.92);
     selection-background-color: rgba({r}, {g}, {b}, 0.35);
-    font-size: {max(12, cfg.lyric_font_size - 4)}px;
+    font-size: {sp(max(12, cfg.lyric_font_size - 4))}px;
 {plain_font_rule}}}
 
 #OverlayTrackMeta {{
@@ -232,10 +359,10 @@ QSlider::sub-page:horizontal {{
 QSlider::handle:horizontal {{
     background: rgb({r}, {g}, {b});
     border: 2px solid #FFFFFF;
-    width: 14px;
-    height: 14px;
-    margin: -5px 0;
-    border-radius: 7px;
+    width: {sp(14)}px;
+    height: {sp(14)}px;
+    margin: -{sp(5)}px 0;
+    border-radius: {sp(7)}px;
 }}
 
 QLineEdit#HistorySearchInput:focus {{
@@ -252,6 +379,7 @@ QPushButton#HotkeyCaptureBtn[recording="true"] {{
     border: 1px solid rgba({r}, {g}, {b}, 0.85);
     color: #FFFFFF;
 }}
+{scaled_block}
 """
 
 

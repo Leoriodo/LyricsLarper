@@ -18,6 +18,7 @@ from lyricslarper.theme import (
     ThemeConfig,
     ThemeStore,
     build_dynamic_theme_qss,
+    compute_ui_scale,
     hex_to_rgb,
     normalize_font_family,
     normalize_hex_color,
@@ -170,3 +171,11 @@ class TestThemeStoreAndConfig:
         assert legacy.lyric_font_family == ""
         assert legacy.lyric_text_color == "#FFFFFF"
         assert legacy.lyrics_only_transparent is False
+
+    def test_responsive_ui_scale_and_scaled_qss(self) -> None:
+        assert compute_ui_scale(490, 610) == 1.0
+        assert 1.2 <= compute_ui_scale(800, 800) <= 1.35
+        assert compute_ui_scale(1920, 1080) == 1.55
+        qss_scaled = build_dynamic_theme_qss(ThemeConfig(), ui_scale=1.5)
+        assert "#PanelHeading" in qss_scaled
+        assert "font-size: 24px;" in qss_scaled

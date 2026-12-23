@@ -74,6 +74,7 @@ class LyricLineLabel(QLabel):
         font_family: str = "",
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
+        ui_scale: float = 1.0,
     ) -> None:
         display_text = line.text if line.text.strip() else "♪  •  •  •  ♪"
         super().__init__(display_text, parent)
@@ -85,6 +86,7 @@ class LyricLineLabel(QLabel):
         self._font_family = normalize_font_family(font_family)
         self._text_color_hex = normalize_hex_color(text_color_hex, "#FFFFFF")
         self._transparent_mode = bool(transparent_mode)
+        self._ui_scale = max(1.0, min(1.6, float(ui_scale)))
 
         self.setWordWrap(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -100,17 +102,20 @@ class LyricLineLabel(QLabel):
         font_family: str = "",
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
+        ui_scale: float = 1.0,
     ) -> None:
         new_size = max(15, min(26, int(active_font_size)))
         new_family = normalize_font_family(font_family)
         new_color = normalize_hex_color(text_color_hex, "#FFFFFF")
         new_trans = bool(transparent_mode)
+        new_scale = max(1.0, min(1.6, float(ui_scale)))
         if (
             accent_hex == self._accent_hex
             and new_size == self._active_font_size
             and new_family == self._font_family
             and new_color == self._text_color_hex
             and new_trans == self._transparent_mode
+            and abs(new_scale - self._ui_scale) < 0.005
         ):
             return
         self._accent_hex = accent_hex
@@ -118,6 +123,7 @@ class LyricLineLabel(QLabel):
         self._font_family = new_family
         self._text_color_hex = new_color
         self._transparent_mode = new_trans
+        self._ui_scale = new_scale
         self._apply_style()
 
     def set_visual_state(self, state: str) -> None:
@@ -130,9 +136,12 @@ class LyricLineLabel(QLabel):
         r, g, b = hex_to_rgb(self._accent_hex)
         tr, tg, tb = hex_to_rgb(self._text_color_hex)
         hover_bg = "rgba(255, 255, 255, 0.08)" if self._hovered else "transparent"
-        active_px = self._active_font_size
-        next_px = max(12, active_px - 4)
-        other_px = max(11, active_px - 5)
+        s = self._ui_scale
+        active_px = int(round(self._active_font_size * s))
+        next_px = max(12, int(round((self._active_font_size - 4) * s)))
+        other_px = max(11, int(round((self._active_font_size - 5) * s)))
+        pad_act_x, pad_act_y = int(round(18 * s)), int(round(10 * s))
+        pad_oth_x, pad_nxt_y, pad_oth_y = int(round(16 * s)), int(round(7 * s)), int(round(6 * s))
         font_rule = f'font-family: "{self._font_family}";' if self._font_family else ""
 
         if self._state == "active":
@@ -147,7 +156,7 @@ class LyricLineLabel(QLabel):
                     background-color: {active_bg};
                     border: none;
                     border-radius: 14px;
-                    padding: 10px 18px;
+                    padding: {pad_act_y}px {pad_act_x}px;
                 }}
                 """
             )
@@ -162,7 +171,7 @@ class LyricLineLabel(QLabel):
                     font-weight: 500;
                     background-color: {hover_bg};
                     border-radius: 12px;
-                    padding: 7px 16px;
+                    padding: {pad_nxt_y}px {pad_oth_x}px;
                 }}
                 """
             )
@@ -177,7 +186,7 @@ class LyricLineLabel(QLabel):
                     font-weight: 400;
                     background-color: {hover_bg};
                     border-radius: 12px;
-                    padding: 6px 16px;
+                    padding: {pad_oth_y}px {pad_oth_x}px;
                 }}
                 """
             )
@@ -192,7 +201,7 @@ class LyricLineLabel(QLabel):
                     font-weight: 500;
                     background-color: {hover_bg};
                     border-radius: 12px;
-                    padding: 6px 16px;
+                    padding: {pad_oth_y}px {pad_oth_x}px;
                 }}
                 """
             )
@@ -213,8 +222,9 @@ class LyricLineLabel(QLabel):
             radius = 14 if self._state == "active" else 12
             painter.drawRoundedRect(self.rect(), radius, radius)
 
-        pad_x = 18 if self._state == "active" else 16
-        pad_y = 10 if self._state == "active" else (7 if self._state == "next" else 6)
+        s = self._ui_scale
+        pad_x = int(round((18 if self._state == "active" else 16) * s))
+        pad_y = int(round((10 if self._state == "active" else (7 if self._state == "next" else 6)) * s))
         text_rect = QRect(
             pad_x,
             pad_y,
@@ -287,6 +297,7 @@ class LyricsWidget(QWidget):
         self._font_family: str = ""
         self._text_color_hex: str = "#FFFFFF"
         self._transparent_mode: bool = False
+        self._ui_scale: float = 1.0
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -443,15 +454,26 @@ class LyricsWidget(QWidget):
         font_family: str = "",
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
+        ui_scale: float = 1.0,
     ) -> None:
         self._accent_hex = accent_hex
         self._active_font_size = max(15, min(26, int(active_font_size)))
         self._font_family = normalize_font_family(font_family)
         self._text_color_hex = normalize_hex_color(text_color_hex, "#FFFFFF")
         self._transparent_mode = bool(transparent_mode)
+        self._ui_scale = max(1.0, min(1.6, float(ui_scale)))
 
         tr, tg, tb = hex_to_rgb(self._text_color_hex)
         shadow_rgb = _shadow_rgb_for_text(tr, tg, tb)
+        s = self._ui_scale
+
+        self._message_title.setStyleSheet(
+            f"color: rgba(248, 250, 252, 0.90); font-size: {int(round(16 * s))}px; font-weight: 600;"
+        )
+        self._message_subtitle.setStyleSheet(
+            f"color: rgba(203, 213, 225, 0.65); font-size: {int(round(12 * s))}px; margin-top: 6px;"
+        )
+        self._synced_layout.setSpacing(int(round(8 * s)))
 
         self._scroll_area.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -471,6 +493,7 @@ class LyricsWidget(QWidget):
                 font_family=self._font_family,
                 text_color_hex=self._text_color_hex,
                 transparent_mode=self._transparent_mode,
+                ui_scale=self._ui_scale,
             )
         if self._line_widgets:
             QTimer.singleShot(20, self._scroll_active_to_center)
@@ -492,6 +515,7 @@ class LyricsWidget(QWidget):
                     font_family=self._font_family,
                     text_color_hex=self._text_color_hex,
                     transparent_mode=self._transparent_mode,
+                    ui_scale=self._ui_scale,
                 )
                 label.line_clicked.connect(self._on_line_clicked)
                 self._synced_layout.addWidget(label)

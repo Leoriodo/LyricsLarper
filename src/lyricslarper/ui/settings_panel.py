@@ -146,6 +146,9 @@ class SettingsPanel(QWidget):
         self._pending_update: Optional[UpdateInfo] = None
         self._silent_update_check: bool = False
         self._games_populated: bool = False
+        self._ui_scale: float = 1.0
+        self._hk_tags: list[QLabel] = []
+        self._hk_buttons: list[HotkeyCaptureButton] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
@@ -461,9 +464,11 @@ class SettingsPanel(QWidget):
             tag = QLabel(label, parent_w)
             tag.setObjectName("SettingRowTitle")
             tag.setFixedWidth(116)
+            self._hk_tags.append(tag)
             row.addWidget(tag)
             btn = HotkeyCaptureButton(allow_clear=allow_clear, placeholder=placeholder, parent=parent_w)
             btn.hotkey_changed.connect(self._on_apply_hotkeys)
+            self._hk_buttons.append(btn)
             row.addWidget(btn, 1)
             container_layout.addLayout(row)
             return btn
@@ -599,6 +604,24 @@ class SettingsPanel(QWidget):
             sw.set_accent_color(hex_color)
         for sw in self._gp_list_container.findChildren(ToggleSwitch):
             sw.set_accent_color(hex_color)
+
+    def set_ui_scale(self, scale: float) -> None:
+        s = max(1.0, min(1.6, float(scale)))
+        if abs(s - self._ui_scale) < 0.005:
+            return
+        self._ui_scale = s
+        self.theme_panel.set_ui_scale(s)
+        for row in self._toggle_rows:
+            row.set_ui_scale(s)
+        for sw in self._toggle_switches:
+            sw.set_ui_scale(s)
+        for sw in self._gp_list_container.findChildren(ToggleSwitch):
+            sw.set_ui_scale(s)
+        tag_w = int(round(116 * s))
+        for tag in self._hk_tags:
+            tag.setFixedWidth(tag_w)
+        for btn in self._hk_buttons:
+            btn.set_ui_scale(s)
 
     def _on_embedded_theme_changed(self, config: ThemeConfig) -> None:
         cfg = config.normalized()
@@ -900,6 +923,7 @@ class SettingsPanel(QWidget):
             row.addWidget(meta, 1)
 
             ghost_sw = ToggleSwitch(checked=prof.click_through, accent_hex=self._accent_hex, parent=card)
+            ghost_sw.set_ui_scale(self._ui_scale)
             ghost_sw.setToolTip("Click-Through Ghost Mode for this game")
             ghost_sw.toggled.connect(
                 lambda checked, pname=prof.process_name: self._on_toggle_profile_ghost(pname, checked)

@@ -123,6 +123,7 @@ from ..theme import (
     ThemeConfig,
     ThemeStore,
     build_dynamic_theme_qss,
+    compute_ui_scale,
     hex_to_rgb,
     normalize_font_family,
     normalize_hex_color,
@@ -1106,6 +1107,8 @@ class MainWindow(QWidget):
         self._last_timer_text: str = ""
         self._last_applied_qss: str = ""
         self._last_lyric_style_key: Optional[tuple] = None
+        self._ui_scale: float = 1.0
+        self._content_side_pad: int = 0
         self._theme_save_timer = QTimer(self)
         self._theme_save_timer.setSingleShot(True)
         self._theme_save_timer.setInterval(300)
@@ -1317,8 +1320,15 @@ class MainWindow(QWidget):
 
         full_layout.addWidget(title_bar)
 
+        # Centered responsive body wrapper (keeps title bar full-width while centering content on wide/fullscreen displays)
+        self._full_body_wrap = QWidget(full_page)
+        self._full_body_layout = QVBoxLayout(self._full_body_wrap)
+        self._full_body_layout.setContentsMargins(0, 0, 0, 0)
+        self._full_body_layout.setSpacing(12)
+        full_layout.addWidget(self._full_body_wrap, 1)
+
         # 2. Clean Now-Playing Card (Cover Art + Track Meta + Hero Spot Pill + ••• Menu)
-        np_card = QFrame(full_page)
+        np_card = QFrame(self._full_body_wrap)
         np_card.setObjectName("NowPlayingCard")
         np_sp = np_card.sizePolicy()
         np_sp.setRetainSizeWhenHidden(True)
@@ -1422,15 +1432,15 @@ class MainWindow(QWidget):
         self._more_btn.clicked.connect(self._show_more_menu)
         track_row.addWidget(self._more_btn)
 
-        full_layout.addWidget(np_card)
+        self._full_body_layout.addWidget(np_card)
 
         # Live audio input level meter (visible only while listening)
-        self._level_bar = AudioLevelBar(full_page)
+        self._level_bar = AudioLevelBar(self._full_body_wrap)
         self._level_bar.setVisible(False)
-        full_layout.addWidget(self._level_bar)
+        self._full_body_layout.addWidget(self._level_bar)
 
         # Compact AI model download progress bar (visible only during one-time model download)
-        self._dl_progress_box = QWidget(full_page)
+        self._dl_progress_box = QWidget(self._full_body_wrap)
         dl_box_layout = QVBoxLayout(self._dl_progress_box)
         dl_box_layout.setContentsMargins(2, 0, 2, 2)
         dl_box_layout.setSpacing(4)
@@ -1447,10 +1457,10 @@ class MainWindow(QWidget):
         dl_box_layout.addWidget(self._dl_progress_bar)
 
         self._dl_progress_box.setVisible(False)
-        full_layout.addWidget(self._dl_progress_box)
+        self._full_body_layout.addWidget(self._dl_progress_box)
 
         # 3. Expansive Main Content Area: Lyrics / History / Theme / Settings / Lyrics Picker
-        self._content_stack = QStackedWidget(full_page)
+        self._content_stack = QStackedWidget(self._full_body_wrap)
 
         self._lyrics_widget = LyricsWidget(self._content_stack)
         self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=False, radius=20))
@@ -1485,10 +1495,10 @@ class MainWindow(QWidget):
         self._content_stack.addWidget(self._lyrics_picker_panel)
 
         self._content_stack.setCurrentIndex(self._VIEW_LYRICS)
-        full_layout.addWidget(self._content_stack, 1)
+        self._full_body_layout.addWidget(self._content_stack, 1)
 
         # 4. Floating Bottom Playback & Sync Dock (Apple Music / Cider Island style)
-        dock = QFrame(full_page)
+        dock = QFrame(self._full_body_wrap)
         dock.setObjectName("PlaybackDock")
         dock.setFixedHeight(44)
         dock_sp = dock.sizePolicy()
@@ -1554,7 +1564,7 @@ class MainWindow(QWidget):
         nudge_layout.addWidget(self._nudge_fwd_btn)
 
         footer_row.addWidget(nudge_capsule)
-        full_layout.addWidget(dock)
+        self._full_body_layout.addWidget(dock)
 
         self._mode_stack.addWidget(full_page)
 
@@ -2034,7 +2044,39 @@ class MainWindow(QWidget):
         super().showEvent(event)
         self._sync_win32_styles()
         self._update_maximized_margins()
+        self._update_responsive_layout()
         self._update_sync_timer_interval()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_layout()
+
+    def _update_responsive_layout(self) -> None:
+        """Scale fonts/controls proportionally and center wide/fullscreen views cleanly."""
+        if not hasattr(self, "_full_body_layout"):
+            return
+        new_scale = 1.0 if self._overlay_mode else compute_ui_scale(self.width(), self.height())
+
+        # Center content column gracefully when the window is wide / maximized
+        if self._overlay_mode:
+            side_pad = 0
+        else:
+            max_col = int(round(760 * new_scale))
+            avail_w = max(0, self.width() - 32)
+            side_pad = max(0, (avail_w - max_col) // 2) if avail_w > max_col + 40 else 0
+
+        if side_pad != self._content_side_pad:
+            self._content_side_pad = side_pad
+            self._full_body_layout.setContentsMargins(side_pad, 0, side_pad, 0)
+
+        if abs(new_scale - self._ui_scale) >= 0.005:
+            self._ui_scale = new_scale
+            self._title_bar.setFixedHeight(int(round(32 * new_scale)))
+            self._footer_dock.setFixedHeight(int(round(44 * new_scale)))
+            cov_sz = int(round(56 * min(1.35, new_scale)))
+            self._cover_label.setFixedSize(cov_sz, cov_sz)
+            self._settings_panel.set_ui_scale(new_scale)
+            self.apply_theme(self._theme_config, persist=False)
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -2992,7 +3034,7 @@ class MainWindow(QWidget):
         if persist:
             self._theme_save_timer.start()
 
-        full_qss = self._base_qss + "\n" + build_dynamic_theme_qss(cfg)
+        full_qss = self._base_qss + "\n" + build_dynamic_theme_qss(cfg, ui_scale=self._ui_scale)
         if full_qss != self._last_applied_qss:
             self._last_applied_qss = full_qss
             self.setStyleSheet(full_qss)
@@ -3008,6 +3050,7 @@ class MainWindow(QWidget):
             cfg.lyric_font_family,
             cfg.lyric_text_color,
             cfg.lyrics_only_transparent,
+            self._ui_scale,
         )
         if lyric_style_key != self._last_lyric_style_key:
             self._last_lyric_style_key = lyric_style_key
@@ -3017,6 +3060,7 @@ class MainWindow(QWidget):
                 font_family=cfg.lyric_font_family,
                 text_color_hex=cfg.lyric_text_color,
                 transparent_mode=cfg.lyrics_only_transparent,
+                ui_scale=self._ui_scale,
             )
 
         self._settings_panel.set_theme_config(cfg)

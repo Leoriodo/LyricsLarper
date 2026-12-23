@@ -74,6 +74,7 @@ class ThemePanel(QWidget):
         self._swatch_buttons: dict[str, QPushButton] = {}
         self._lyric_color_buttons: dict[str, QPushButton] = {}
         self._fonts_populated: bool = False
+        self._ui_scale: float = 1.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0 if embedded else 2, 0, 0 if embedded else 2)
@@ -353,6 +354,85 @@ class ThemePanel(QWidget):
         self._transparent_cb.set_accent_color(hex_color)
         self._dynamic_tint_cb.set_accent_color(hex_color)
 
+    def set_ui_scale(self, scale: float) -> None:
+        s = max(1.0, min(1.6, float(scale)))
+        if abs(s - self._ui_scale) < 0.005:
+            return
+        self._ui_scale = s
+        self._transparent_cb.set_ui_scale(s)
+        self._dynamic_tint_cb.set_ui_scale(s)
+
+        preset_px = int(round(11 * s))
+        preset_py = int(round(7 * s))
+        preset_px_h = int(round(10 * s))
+        for key, btn in self._preset_buttons.items():
+            preset = THEME_PRESETS[key]
+            pr, pg, pb = preset.primary_rgb
+            sr, sg, sb = preset.secondary_rgb
+            btn.setStyleSheet(
+                f"""
+                QPushButton#PresetCardBtn {{
+                    background: qlineargradient(
+                        x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba({pr}, {pg}, {pb}, 0.88),
+                        stop:1 rgba({sr}, {sg}, {sb}, 0.88)
+                    );
+                    border: 1px solid rgba(255, 255, 255, 0.14);
+                    border-radius: 10px;
+                    padding: {preset_py}px {preset_px_h}px;
+                    color: #FFFFFF;
+                    font-size: {preset_px}px;
+                    font-weight: 600;
+                    text-align: center;
+                }}
+                QPushButton#PresetCardBtn:hover {{
+                    border-color: rgba(255, 255, 255, 0.42);
+                }}
+                QPushButton#PresetCardBtn:checked {{
+                    border: 2px solid {preset.accent_hex};
+                }}
+                """
+            )
+
+        sw_sz = int(round(22 * (1.0 + (s - 1.0) * 0.6)))
+        sw_rad = sw_sz // 2
+        for hex_color, sw in self._swatch_buttons.items():
+            sw.setFixedSize(sw_sz, sw_sz)
+            sw.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {hex_color};
+                    border: 2px solid rgba(255, 255, 255, 0.18);
+                    border-radius: {sw_rad}px;
+                }}
+                QPushButton:hover {{
+                    border-color: #FFFFFF;
+                }}
+                QPushButton:checked {{
+                    border: 2px solid #FFFFFF;
+                }}
+                """
+            )
+        for hex_color, sw in self._lyric_color_buttons.items():
+            checked_border = "#38BDF8" if hex_color.upper() == "#FFFFFF" else "#FFFFFF"
+            sw.setFixedSize(sw_sz, sw_sz)
+            sw.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {hex_color};
+                    border: 2px solid rgba(255, 255, 255, 0.24);
+                    border-radius: {sw_rad}px;
+                }}
+                QPushButton:hover {{
+                    border-color: {checked_border};
+                }}
+                QPushButton:checked {{
+                    border: 2px solid {checked_border};
+                }}
+                """
+            )
+        self._update_font_preview()
+
     def set_config(self, config: ThemeConfig) -> None:
         self._config = config.normalized()
         self.set_accent_color(self._config.accent_color)
@@ -468,7 +548,8 @@ class ThemePanel(QWidget):
     def _update_font_preview(self) -> None:
         fam = self._config.lyric_font_family
         font_rule = f'font-family: "{fam}";' if fam else ""
-        preview_px = max(14, min(22, self._config.lyric_font_size))
+        preview_px = int(round(max(14, min(22, self._config.lyric_font_size)) * self._ui_scale))
+        pad_y = int(round(10 * self._ui_scale))
         color_hex = self._config.lyric_text_color
         self._font_preview_lbl.setStyleSheet(
             f"""
@@ -479,7 +560,7 @@ class ThemePanel(QWidget):
                 font-weight: 700;
                 background-color: rgba(0, 0, 0, 0.22);
                 border-radius: 11px;
-                padding: 10px 12px;
+                padding: {pad_y}px 14px;
             }}
             """
         )
