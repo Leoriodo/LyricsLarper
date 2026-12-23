@@ -121,6 +121,7 @@ class SettingsPanel(QWidget):
     switch_to_theme = Signal()
     status_message = Signal(str)
     relaunch_requested = Signal()
+    quit_for_update_requested = Signal()
     update_available = Signal(str)  # latest version string, or "" when up to date
 
     _MODEL_CHOICES: list[tuple[str, str]] = [
@@ -1141,6 +1142,12 @@ class SettingsPanel(QWidget):
             webbrowser.open(url)
             self._upd_status_lbl.setText("Opened download link for the new standalone Windows build.")
             self.status_message.emit("Opened standalone release download")
+            return
+        if ok and message == "restarting_frozen":
+            self._install_upd_btn.setVisible(False)
+            self._upd_status_lbl.setText("Installing update & restarting LyricsLarper...")
+            self.status_message.emit("Installing update & restarting...")
+            self.quit_for_update_requested.emit()
             return
         self._upd_status_lbl.setText(message)
         self.status_message.emit(message)

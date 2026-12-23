@@ -14,7 +14,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from lyricslarper.updater import (
+    _find_frozen_archive_root,
     apply_update_from_zip,
+    build_frozen_updater_script,
     is_newer_version,
     parse_github_release_payload,
     parse_version,
@@ -132,3 +134,40 @@ class TestApplyUpdateFromZip:
 
         with pytest.raises(ValueError, match="Unsafe path"):
             apply_update_from_zip(zip_path, project)
+
+
+class TestFrozenExeSelfUpdater:
+    def test_find_frozen_archive_root_nested_and_flat(self, tmp_path: Path) -> None:
+        nested = tmp_path / "ext1" / "LyricsLarper"
+        nested.mkdir(parents=True)
+        (nested / "LyricsLarper.exe").write_bytes(b"MZ")
+        assert _find_frozen_archive_root(tmp_path / "ext1") == nested
+
+        flat = tmp_path / "ext2"
+        flat.mkdir()
+        (flat / "LyricsLarper.exe").write_bytes(b"MZ")
+        assert _find_frozen_archive_root(flat) == flat
+
+    def test_updater_script_mirrors_only_internal_and_preserves_parent_files(
+        self, tmp_path: Path
+    ) -> None:
+        staged = tmp_path / "staging" / "extracted" / "LyricsLarper"
+        install = tmp_path / "install"
+        (staged / "_internal").mkdir(parents=True)
+        install.mkdir()
+
+        script = build_frozen_updater_script(
+            staged_dir=staged,
+            install_dir=install,
+            exe_name="LyricsLarper.exe",
+            wait_pid=424242,
+            staging_root=tmp_path / "staging",
+        )
+        assert 'WAIT_PID=424242' in script
+        # Must mirror _internal cleanly...
+        assert f'robocopy "{staged.resolve()}\\_internal" "{install.resolve()}\\_internal" /E /MIR' in script
+        # ...and copy top-level files WITHOUT /MIR on install_dir itself
+        top_copy = f'robocopy "{staged.resolve()}" "{install.resolve()}" "LyricsLarper.exe" "README.md" "LICENSE"'
+        assert top_copy in script
+        assert f'"{install.resolve()}" /E /MIR' not in script
+        assert f'start "" "{install.resolve()}\\LyricsLarper.exe"' in script

@@ -189,6 +189,160 @@ def _find_archive_root(extract_dir: Path) -> Optional[Path]:
     return None
 
 
+def _find_frozen_archive_root(extract_dir: Path, exe_name: str = "LyricsLarper.exe") -> Optional[Path]:
+    """Locate the directory containing ``LyricsLarper.exe`` inside an extracted Windows build ZIP."""
+    target = exe_name.lower()
+    for p in extract_dir.iterdir():
+        if p.is_file() and p.name.lower() == target:
+            return extract_dir
+    for child in extract_dir.iterdir():
+        if not child.is_dir():
+            continue
+        for p in child.iterdir():
+            if p.is_file() and p.name.lower() == target:
+                return child
+    return None
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Return True if the current user can create and delete files inside ``path``."""
+    try:
+        probe = path / f".lyricslarper_upd_probe_{os.getpid()}.tmp"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def build_frozen_updater_script(
+    staged_dir: Path,
+    install_dir: Path,
+    exe_name: str,
+    wait_pid: int,
+    staging_root: Path,
+) -> str:
+    """Build a hidden Windows .cmd script that swaps a frozen PyInstaller --onedir build in-place.
+
+    Mirrors ONLY ``_internal`` and copies top-level release files (never ``/MIR`` on ``install_dir``)
+    so unrelated files in the same folder (e.g. Downloads/Desktop) can never be deleted.
+    """
+    staged_s = str(staged_dir.resolve())
+    install_s = str(install_dir.resolve())
+    staging_s = str(staging_root.resolve())
+    exe_clean = Path(exe_name).name
+
+    lines = [
+        "@echo off",
+        "setlocal",
+        f'set "WAIT_PID={int(wait_pid)}"',
+        "set /a TRIES=0",
+        ":wait_loop",
+        'tasklist /FI "PID eq %WAIT_PID%" 2>nul | find "%WAIT_PID%" >nul',
+        "if not errorlevel 1 (",
+        "    set /a TRIES+=1",
+        "    if %TRIES% LSS 25 (",
+        "        timeout /t 1 /nobreak >nul",
+        "        goto wait_loop",
+        "    )",
+        ")",
+        "timeout /t 1 /nobreak >nul",
+        f'if exist "{staged_s}\\_internal" (',
+        f'    robocopy "{staged_s}\\_internal" "{install_s}\\_internal" /E /MIR /R:8 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+        ")",
+        f'robocopy "{staged_s}" "{install_s}" "{exe_clean}" "README.md" "LICENSE" /R:8 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+        f'start "" "{install_s}\\{exe_clean}"',
+        f'rmdir /s /q "{staging_s}" >nul 2>&1',
+        '(goto) 2>nul & del "%~f0"',
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _download_frozen_and_spawn_updater(
+    info: UpdateInfo,
+    install_dir: Path,
+    exe_name: str,
+    emit: Callable[[float, str], None],
+) -> tuple[bool, str]:
+    """Download the standalone Windows ZIP, stage it in %TEMP%, and launch the detached swapper."""
+    if not info.exe_download_url or sys.platform != "win32":
+        return False, "frozen"
+    if not _is_dir_writable(install_dir):
+        logger.warning("Install dir %s is not writable; falling back to browser download", install_dir)
+        return False, "frozen"
+
+    staging_root = Path(tempfile.mkdtemp(prefix="lyricslarper_exe_upd_"))
+    tmp_zip = staging_root / "release.zip"
+    extract_dir = staging_root / "extracted"
+
+    try:
+        emit(0.05, f"Downloading v{info.latest_version}...")
+        headers = {"User-Agent": APP_USER_AGENT}
+        with httpx.Client(timeout=180.0, follow_redirects=True, headers=headers) as client:
+            with client.stream("GET", info.exe_download_url) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with open(tmp_zip, "wb") as out_f:
+                    for chunk in resp.iter_bytes(chunk_size=131072):
+                        if not chunk:
+                            continue
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            frac = 0.05 + 0.65 * min(1.0, downloaded / total)
+                            dl_mb = downloaded / (1024 * 1024)
+                            tot_mb = total / (1024 * 1024)
+                            emit(frac, f"Downloading v{info.latest_version}... {dl_mb:.1f} / {tot_mb:.1f} MB")
+
+        emit(0.76, "Extracting Windows update...")
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        _safe_extract_zip(tmp_zip, extract_dir)
+        try:
+            tmp_zip.unlink()
+        except OSError:
+            pass
+
+        staged_dir = _find_frozen_archive_root(extract_dir, exe_name=exe_name)
+        if staged_dir is None:
+            raise ValueError(f"Update archive is missing {exe_name}")
+
+        emit(0.92, "Preparing in-place update...")
+        script_text = build_frozen_updater_script(
+            staged_dir=staged_dir,
+            install_dir=install_dir,
+            exe_name=exe_name,
+            wait_pid=os.getpid(),
+            staging_root=staging_root,
+        )
+        fd, script_path_str = tempfile.mkstemp(prefix="lyricslarper_apply_", suffix=".cmd")
+        os.close(fd)
+        script_path = Path(script_path_str)
+        script_path.write_text(script_text, encoding="utf-8")
+
+        creation_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(script_path)],
+            cwd=str(Path(tempfile.gettempdir())),
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+        emit(1.0, f"Installing v{info.latest_version} & restarting...")
+        return True, "restarting_frozen"
+    except httpx.HTTPError as exc:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        logger.warning("Frozen update download failed: %s", exc)
+        return False, "Download failed — check internet connection."
+    except Exception as exc:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        logger.exception("Frozen update staging failed")
+        return False, f"Update failed: {exc}"
+
+
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
     """Extract a ZIP archive safely, blocking path traversal outside ``dest_dir``."""
     dest_resolved = dest_dir.resolve()
@@ -248,18 +402,16 @@ def download_and_apply_update(
     project_root: Optional[Path] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[bool, str]:
-    """Download a GitHub release ZIP, update local files, and install any new requirements.
+    """Download a GitHub release ZIP and apply it automatically (both source and frozen EXE).
 
-    Returns ``(ok, message)``. When running as a frozen ``.exe``, returns
-    ``(False, "frozen")`` so the caller can open the GitHub Release page instead.
+    Returns ``(ok, message)``:
+    - Source install: returns ``(True, "Updated to vX.Y.Z! Restarting...")``
+    - Frozen EXE install: stages the new build, spawns a silent swapper script, and returns
+      ``(True, "restarting_frozen")`` so the app exits cleanly while the updater replaces files
+      and relaunches ``LyricsLarper.exe``.
+    - If a frozen install lacks write permissions or an EXE asset, returns ``(False, "frozen")``
+      so the caller can fall back to opening the download URL.
     """
-    if getattr(sys, "frozen", False):
-        return False, "frozen"
-
-    if not info.download_url:
-        return False, "Release has no downloadable ZIP archive."
-
-    root = project_root if project_root is not None else get_project_root()
 
     def _emit(frac: float, msg: str) -> None:
         if progress_cb is not None:
@@ -267,6 +419,20 @@ def download_and_apply_update(
                 progress_cb(max(0.0, min(1.0, frac)), msg)
             except Exception:
                 pass
+
+    if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        return _download_frozen_and_spawn_updater(
+            info=info,
+            install_dir=exe_path.parent,
+            exe_name=exe_path.name,
+            emit=_emit,
+        )
+
+    if not info.download_url:
+        return False, "Release has no downloadable ZIP archive."
+
+    root = project_root if project_root is not None else get_project_root()
 
     fd, tmp_zip_str = tempfile.mkstemp(prefix="lyricslarper_release_", suffix=".zip")
     os.close(fd)
@@ -330,6 +496,7 @@ __all__ = [
     "GITHUB_URL",
     "UpdateInfo",
     "apply_update_from_zip",
+    "build_frozen_updater_script",
     "check_for_updates",
     "download_and_apply_update",
     "is_newer_version",

@@ -1488,6 +1488,7 @@ class MainWindow(QWidget):
         self._settings_panel.switch_to_theme.connect(lambda: self.set_active_view(self._VIEW_THEME))
         self._settings_panel.status_message.connect(self._set_status)
         self._settings_panel.relaunch_requested.connect(self.relaunch_application)
+        self._settings_panel.quit_for_update_requested.connect(self.quit_application)
         self._settings_panel.update_available.connect(self._on_update_available_badge)
         self._content_stack.addWidget(self._settings_panel)
 
