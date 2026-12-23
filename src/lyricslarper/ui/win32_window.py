@@ -368,18 +368,19 @@ def set_topmost_style(hwnd: int, enabled: bool) -> bool:
 
 
 def set_click_through_style(hwnd: int, enabled: bool) -> bool:
-    """Toggle WS_EX_TRANSPARENT on Windows and flush frame changes via SetWindowPos."""
+    """Toggle WS_EX_TRANSPARENT on Windows and flush frame changes only when the style changes."""
     user32 = _get_user32()
     if user32 is None or not hwnd:
         return False
     try:
         style = _get_window_long_ptr(user32, hwnd, GWL_EXSTYLE)
         if enabled:
-            style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
+            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
-            style &= ~WS_EX_TRANSPARENT
-        _set_window_long_ptr(user32, hwnd, GWL_EXSTYLE, style)
-        _refresh_window_frame(user32, hwnd)
+            new_style = style & ~WS_EX_TRANSPARENT
+        if new_style != style:
+            _set_window_long_ptr(user32, hwnd, GWL_EXSTYLE, new_style)
+            _refresh_window_frame(user32, hwnd)
         return True
     except Exception as exc:
         logger.debug("Win32 click-through toggle failed: %s", exc)

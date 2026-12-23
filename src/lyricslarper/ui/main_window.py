@@ -34,6 +34,8 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QCloseEvent,
+    QFont,
+    QFontMetrics,
     QIcon,
     QKeyEvent,
     QLinearGradient,
@@ -286,6 +288,108 @@ def create_tray_icon(listening: bool = False) -> QIcon:
             icon.addPixmap(pix)
     _TRAY_ICON_CACHE[listening] = icon
     return icon
+
+
+class OverlayLyricsCanvas(QWidget):
+    """Pure QPainter 2-line lyrics display for Compact Overlay Mode.
+
+    Draws directly with QPainter instead of calling QLabel.setStyleSheet/setText inside a
+    fixed-size WS_EX_LAYERED window, completely eliminating Windows DWM repaint stalls and
+    word-wrap layout glitches during live lyric transitions.
+    """
+
+    def __init__(self, initial_text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._current_text: str = initial_text
+        self._next_text: str = ""
+        self._base_font_size: int = 19
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def lines(self) -> tuple[str, str]:
+        return (self._current_text, self._next_text)
+
+    def set_base_font_size(self, lyric_font_size: int) -> None:
+        size = max(15, min(26, int(lyric_font_size)))
+        if size != self._base_font_size:
+            self._base_font_size = size
+            self.update()
+
+    def set_lines(self, current_text: str, next_text: str) -> bool:
+        """Update displayed lines; returns True if text actually changed."""
+        cur = current_text or "♪  •  •  •"
+        nxt = (next_text or "").strip()
+        if cur == self._current_text and nxt == self._next_text:
+            return False
+        self._current_text = cur
+        self._next_text = nxt
+        self.update()
+        return True
+
+    def paintEvent(self, _event) -> None:
+        w = self.width()
+        h = self.height()
+        if w <= 8 or h <= 8:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        pad_x = 6
+        avail_w = max(40, w - 2 * pad_x)
+        has_next = bool(self._next_text)
+
+        base_cur = max(14, min(20, self._base_font_size - 2))
+        base_next = max(11, min(14, self._base_font_size - 6))
+
+        next_font = QFont(self.font())
+        next_font.setWeight(QFont.Weight.Medium)
+        next_px = max(10, base_next - 1) if len(self._next_text) > 54 else base_next
+        next_font.setPixelSize(next_px)
+        next_fm = QFontMetrics(next_font)
+        next_h = (next_fm.height() + 2) if has_next else 0
+        gap = 4 if has_next else 0
+        max_cur_h = max(22, h - next_h - gap - 4)
+
+        # Pick largest crisp pixel size that fits cleanly inside max_cur_h without clipping
+        cur_font = QFont(self.font())
+        cur_font.setWeight(QFont.Weight.Bold)
+        wrap_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+        chosen_cur_h = max_cur_h
+        for px in range(base_cur, 11, -1):
+            cur_font.setPixelSize(px)
+            fm = QFontMetrics(cur_font)
+            bounds = fm.boundingRect(QRect(0, 0, avail_w, 400), wrap_flags, self._current_text)
+            chosen_cur_h = bounds.height()
+            if chosen_cur_h <= max_cur_h:
+                break
+
+        cur_draw_h = min(chosen_cur_h + 2, max_cur_h)
+        total_h = cur_draw_h + gap + next_h
+        top_y = max(0, (h - total_h) // 2)
+
+        # Draw active lyric line
+        painter.setFont(cur_font)
+        painter.setPen(QColor(255, 255, 255, 250))
+        cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
+        painter.drawText(
+            cur_rect,
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap),
+            self._current_text,
+        )
+
+        # Draw upcoming lyric line (elided cleanly to 1 line so it never overflows)
+        if has_next:
+            painter.setFont(next_font)
+            painter.setPen(QColor(203, 213, 225, 165))
+            elided_next = next_fm.elidedText(self._next_text, Qt.TextElideMode.ElideRight, avail_w)
+            nxt_rect = QRect(pad_x, top_y + cur_draw_h + gap, avail_w, next_h)
+            painter.drawText(
+                nxt_rect,
+                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+                elided_next,
+            )
 
 
 def _is_interactive_widget(widget: Optional[QWidget], root: QWidget) -> bool:
@@ -959,8 +1063,6 @@ class MainWindow(QWidget):
         self._overlay_mode = False
         self._overlay_progress: float = 0.0
         self._overlay_progress_px: int = -1
-        self._ov_cur_px: int = 0
-        self._ov_next_px: int = 0
         self._click_through = False
         self._always_on_top = False
         self._pre_overlay_size = (460, 600)
@@ -1472,19 +1574,10 @@ class MainWindow(QWidget):
 
         overlay_layout.addLayout(ov_top)
 
-        self._ov_current_line = QLabel(f"Press {self._hotkey_pretty} to spot a track", overlay_page)
-        self._ov_current_line.setObjectName("OverlayCurrentLine")
-        self._ov_current_line.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        self._ov_current_line.setWordWrap(True)
-        self._ov_current_line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        overlay_layout.addWidget(self._ov_current_line)
-
-        self._ov_next_line = QLabel("", overlay_page)
-        self._ov_next_line.setObjectName("OverlayNextLine")
-        self._ov_next_line.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        self._ov_next_line.setWordWrap(True)
-        self._ov_next_line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        overlay_layout.addWidget(self._ov_next_line)
+        self._overlay_canvas = OverlayLyricsCanvas(
+            f"Press {self._hotkey_pretty} to spot a track", overlay_page
+        )
+        overlay_layout.addWidget(self._overlay_canvas, 1)
 
         self._mode_stack.addWidget(overlay_page)
         self._mode_stack.setCurrentIndex(0)
@@ -2115,7 +2208,8 @@ class MainWindow(QWidget):
 
             if not self._always_on_top:
                 self.set_always_on_top(True, persist=False)
-            self._sync_win32_styles()
+            else:
+                self._sync_win32_styles()
             # Re-assert exact fixed overlay geometry after Win32 frame/style updates
             self.setFixedSize(520, 128)
             self.resize(520, 128)
@@ -2129,9 +2223,7 @@ class MainWindow(QWidget):
                         self._sync_timer.start()
                     self._on_sync_tick()
             else:
-                self._apply_overlay_font_sizes(
-                    self._ov_current_line.text(), self._ov_next_line.text()
-                )
+                self._overlay_canvas.set_base_font_size(self._theme_config.lyric_font_size)
             QTimer.singleShot(50, self._refresh_overlay_repaint)
         else:
             if self._active_game_profile is None:
@@ -2190,6 +2282,7 @@ class MainWindow(QWidget):
             )
             self.move(gx, gy)
             self.set_click_through(profile.click_through)
+            QTimer.singleShot(60, self._refresh_overlay_repaint)
             logger.info(
                 "Game profile active: %s (%s) -> overlay (%d, %d) ghost=%s",
                 profile.label,
@@ -2707,16 +2800,13 @@ class MainWindow(QWidget):
             c1 = QColor(*preset.primary_rgb)
             c2 = QColor(*preset.secondary_rgb)
         self._animate_ambient_to(c1, c2)
-        self._ov_cur_px = 0
-        self._ov_next_px = 0
+        self._overlay_canvas.set_base_font_size(cfg.lyric_font_size)
         if self._overlay_mode:
             if self._lyrics_widget.has_synced_lyrics:
                 cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
                 self._on_overlay_lines_changed(cur_line, nxt_line)
             else:
-                self._apply_overlay_font_sizes(
-                    self._ov_current_line.text(), self._ov_next_line.text()
-                )
+                self._overlay_canvas.update()
         self.update()
 
     # ------------------------------------------------------------------
@@ -3556,6 +3646,12 @@ class MainWindow(QWidget):
         self._timer_label.setText(format_timestamp(current_time))
         self._lyrics_widget.update_time(current_time)
 
+        # Belt-and-suspenders: keep Overlay canvas locked to active lyrics even if a signal was missed
+        overlay_text_changed = False
+        if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
+            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+            overlay_text_changed = self._overlay_canvas.set_lines(cur_line, nxt_line)
+
         # Update slim bottom progress bar in Compact Overlay Mode (only repaint on >=1px change)
         total_dur = self._current_track.duration_sec
         if not total_dur:
@@ -3568,7 +3664,11 @@ class MainWindow(QWidget):
             self._overlay_progress = 0.0
         if self._overlay_mode:
             px = int(round(self._overlay_progress * self.width()))
-            if px != self._overlay_progress_px:
+            if overlay_text_changed:
+                self._overlay_progress_px = px
+                if self.isVisible():
+                    self.repaint()
+            elif px != self._overlay_progress_px:
                 self._overlay_progress_px = px
                 self.update()
 
@@ -3718,38 +3818,11 @@ class MainWindow(QWidget):
         self._status_label.setText(text)
         self._status_label.setToolTip(text)
 
-    def _apply_overlay_font_sizes(self, cur: str, cleaned_next: str) -> None:
-        """Apply theme-aware overlay font sizes via QSS only when the target pixel size changes."""
-        base_cur = max(14, min(20, self._theme_config.lyric_font_size - 2))
-        if len(cur) > 78:
-            cur_px = max(12, base_cur - 4)
-        elif len(cur) > 48:
-            cur_px = max(13, base_cur - 2)
-        else:
-            cur_px = base_cur
-
-        base_next = max(11, min(14, self._theme_config.lyric_font_size - 6))
-        next_px = max(10, base_next - 1) if len(cleaned_next) > 56 else base_next
-
-        if cur_px != self._ov_cur_px:
-            self._ov_cur_px = cur_px
-            self._ov_current_line.setStyleSheet(f"font-size: {cur_px}px;")
-
-        if next_px != self._ov_next_px:
-            self._ov_next_px = next_px
-            self._ov_next_line.setStyleSheet(f"font-size: {next_px}px;")
-
     def _on_overlay_lines_changed(self, current_text: str, next_text: str) -> None:
-        cur = current_text or "♪  •  •  •"
-        cleaned_next = (next_text or "").strip()
-
-        self._apply_overlay_font_sizes(cur, cleaned_next)
-        self._ov_current_line.setText(cur)
-        self._ov_next_line.setText(cleaned_next)
-        if self._overlay_mode:
-            self._ov_current_line.update()
-            self._ov_next_line.update()
-            self.update()
+        self._overlay_canvas.set_lines(current_text, next_text)
+        if self._overlay_mode and self.isVisible():
+            # Synchronous repaint forces Qt's WS_EX_LAYERED backing store to flush via UpdateLayeredWindow
+            self.repaint()
 
     def _refresh_overlay_repaint(self) -> None:
         """Re-enforce fixed compact geometry and force a clean repaint after entering Overlay Mode."""
@@ -3758,15 +3831,14 @@ class MainWindow(QWidget):
         if self.width() != 520 or self.height() != 128:
             self.setFixedSize(520, 128)
             self.resize(520, 128)
+        self._overlay_canvas.set_base_font_size(self._theme_config.lyric_font_size)
         if self._lyrics_widget.has_synced_lyrics:
             cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
-            self._on_overlay_lines_changed(cur_line, nxt_line)
-        else:
-            self._apply_overlay_font_sizes(
-                self._ov_current_line.text(), self._ov_next_line.text()
-            )
+            self._overlay_canvas.set_lines(cur_line, nxt_line)
+        self._overlay_canvas.update()
         self._overlay_page.update()
-        self.repaint()
+        if self.isVisible():
+            self.repaint()
 
     def _animate_ambient_to(self, c1: QColor, c2: QColor) -> None:
         self._target_c1 = QColor(c1)
