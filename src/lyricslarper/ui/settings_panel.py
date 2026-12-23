@@ -129,6 +129,12 @@ class SettingsPanel(QWidget):
         ("small", "Small — Best accuracy (~480 MB)"),
     ]
 
+    _ROMANIZATION_CHOICES: list[tuple[str, str]] = [
+        ("dual", "Original + Pronunciation (Romaji / Pinyin)"),
+        ("replace", "Pronunciation Only (Replace non-Latin)"),
+        ("off", "Off (Original script only)"),
+    ]
+
     def __init__(
         self,
         initial_settings: AppSettings,
@@ -268,6 +274,19 @@ class SettingsPanel(QWidget):
         self._dur_slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._dur_slider.installEventFilter(self._no_wheel_filter)
         sc.addWidget(self._dur_slider)
+
+        rom_lbl = QLabel("Lyrics Pronunciation (Japanese, Korean, Chinese…)", sync_card)
+        rom_lbl.setObjectName("SettingSectionLabel")
+        sc.addWidget(rom_lbl)
+
+        self._rom_combo = QComboBox(sync_card)
+        self._rom_combo.setObjectName("SettingsCombo")
+        for key, label in self._ROMANIZATION_CHOICES:
+            self._rom_combo.addItem(label, key)
+        self._rom_combo.currentIndexChanged.connect(self._on_romanization_changed)
+        self._rom_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._rom_combo.installEventFilter(self._no_wheel_filter)
+        sc.addWidget(self._rom_combo)
 
         layout.addWidget(sync_card)
 
@@ -695,6 +714,11 @@ class SettingsPanel(QWidget):
         self._smtc_cb.setChecked(self._settings.auto_media_sync)
         self._smtc_cb.blockSignals(False)
 
+        self._rom_combo.blockSignals(True)
+        rom_idx = self._rom_combo.findData(self._settings.romanization_mode)
+        self._rom_combo.setCurrentIndex(rom_idx if rom_idx >= 0 else 0)
+        self._rom_combo.blockSignals(False)
+
         self._auto_game_overlay_cb.blockSignals(True)
         self._auto_game_overlay_cb.setChecked(self._settings.auto_game_overlay)
         self._auto_game_overlay_cb.blockSignals(False)
@@ -815,6 +839,11 @@ class SettingsPanel(QWidget):
 
     def _on_smtc_toggled(self, checked: bool) -> None:
         self._settings.auto_media_sync = bool(checked)
+        self.settings_changed.emit(self._settings.normalized())
+
+    def _on_romanization_changed(self, _index: int) -> None:
+        mode = str(self._rom_combo.currentData() or "dual")
+        self._settings.romanization_mode = mode
         self.settings_changed.emit(self._settings.normalized())
 
     def _on_auto_game_overlay_toggled(self, checked: bool) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import time
 from typing import Optional
 
@@ -14,7 +15,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import LyricLine, LyricsResult, find_active_line_index
+from ..romanizer import normalize_romanization_mode, romanize_lines
 from ..theme import hex_to_rgb, normalize_font_family, normalize_hex_color
 
 
@@ -75,10 +77,17 @@ class LyricLineLabel(QLabel):
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
         ui_scale: float = 1.0,
+        romanized_text: str = "",
+        romanization_mode: str = "off",
     ) -> None:
         display_text = line.text if line.text.strip() else "♪  •  •  •  ♪"
         super().__init__(display_text, parent)
         self.time_sec = line.time_sec
+        self._orig_text = display_text
+        self._rom_text = (romanized_text or "").strip()
+        self._rom_mode = normalize_romanization_mode(romanization_mode)
+        self._primary_text = display_text
+        self._sub_text = ""
         self._state = "upcoming"
         self._hovered = False
         self._accent_hex = accent_hex
@@ -93,7 +102,62 @@ class LyricLineLabel(QLabel):
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.setToolTip(f"Click to sync lyrics to {int(line.time_sec // 60)}:{int(line.time_sec % 60):02d}")
+        self._sync_display_strings()
         self._apply_style()
+
+    def set_romanization(self, romanized_text: str, mode: str) -> None:
+        rom = (romanized_text or "").strip()
+        norm_mode = normalize_romanization_mode(mode)
+        if rom == self._rom_text and norm_mode == self._rom_mode:
+            return
+        self._rom_text = rom
+        self._rom_mode = norm_mode
+        self._sync_display_strings()
+        self._apply_style()
+
+    def _sync_display_strings(self) -> None:
+        if self._rom_mode == "replace" and self._rom_text:
+            self._primary_text = self._rom_text
+            self._sub_text = ""
+        elif self._rom_mode == "dual" and self._rom_text:
+            self._primary_text = self._orig_text
+            self._sub_text = self._rom_text
+        else:
+            self._primary_text = self._orig_text
+            self._sub_text = ""
+
+    def _update_label_text(self) -> None:
+        if not self._sub_text:
+            self.setTextFormat(Qt.TextFormat.PlainText)
+            self.setText(self._primary_text)
+            return
+
+        if self._transparent_mode:
+            # Plain 2-line string gives QLabel exact sizeHint; paintEvent renders styled shadow text
+            self.setTextFormat(Qt.TextFormat.PlainText)
+            self.setText(f"{self._primary_text}\n{self._sub_text}")
+            return
+
+        tr, tg, tb = hex_to_rgb(self._text_color_hex)
+        s = self._ui_scale
+        base_px = (
+            int(round(self._active_font_size * s))
+            if self._state == "active"
+            else (
+                max(12, int(round((self._active_font_size - 4) * s)))
+                if self._state == "next"
+                else max(11, int(round((self._active_font_size - 5) * s)))
+            )
+        )
+        sub_px = max(10, int(round(base_px * 0.72)))
+        sub_alpha = 0.78 if self._state == "active" else (0.58 if self._state == "next" else 0.42)
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setText(
+            f"<div>{html.escape(self._primary_text)}</div>"
+            f'<div style="font-size:{sub_px}px; font-weight:500; '
+            f'color:rgba({tr},{tg},{tb},{sub_alpha}); margin-top:2px;">'
+            f"{html.escape(self._sub_text)}</div>"
+        )
 
     def set_theme_style(
         self,
@@ -205,6 +269,7 @@ class LyricLineLabel(QLabel):
                 }}
                 """
             )
+        self._update_label_text()
 
     def paintEvent(self, event) -> None:
         if not self._transparent_mode:
@@ -248,13 +313,50 @@ class LyricLineLabel(QLabel):
             fg_alpha, sh_alpha = 174, 165
             offsets = ((-1, 0), (1, 0), (0, 1), (0, 2))
 
-        text = self.text()
+        if not self._sub_text:
+            painter.setPen(QColor(sr, sg, sb, sh_alpha))
+            for dx, dy in offsets:
+                painter.drawText(text_rect.translated(dx, dy), flags, self._primary_text)
+            painter.setPen(QColor(tr, tg, tb, fg_alpha))
+            painter.drawText(text_rect, flags, self._primary_text)
+            return
+
+        # Dual-line transparent rendering: original line on top, smaller pronunciation below
+        pri_font = QFont(painter.font())
+        pri_px = pri_font.pixelSize() if pri_font.pixelSize() > 0 else int(round(self._active_font_size * s))
+        sub_font = QFont(pri_font)
+        sub_font.setWeight(QFont.Weight.Medium)
+        sub_font.setPixelSize(max(10, int(round(pri_px * 0.72))))
+
+        wrap_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+        pri_h = QFontMetrics(pri_font).boundingRect(
+            QRect(0, 0, text_rect.width(), 400), wrap_flags, self._primary_text
+        ).height()
+        sub_h = QFontMetrics(sub_font).boundingRect(
+            QRect(0, 0, text_rect.width(), 400), wrap_flags, self._sub_text
+        ).height()
+        gap = 3
+        total_h = pri_h + gap + sub_h
+        top_y = text_rect.y() + max(0, (text_rect.height() - total_h) // 2)
+
+        pri_rect = QRect(text_rect.x(), top_y, text_rect.width(), pri_h + 2)
+        sub_rect = QRect(text_rect.x(), top_y + pri_h + gap, text_rect.width(), sub_h + 2)
+
+        painter.setFont(pri_font)
         painter.setPen(QColor(sr, sg, sb, sh_alpha))
         for dx, dy in offsets:
-            painter.drawText(text_rect.translated(dx, dy), flags, text)
-
+            painter.drawText(pri_rect.translated(dx, dy), flags, self._primary_text)
         painter.setPen(QColor(tr, tg, tb, fg_alpha))
-        painter.drawText(text_rect, flags, text)
+        painter.drawText(pri_rect, flags, self._primary_text)
+
+        painter.setFont(sub_font)
+        sub_fg_alpha = max(90, int(round(fg_alpha * 0.80)))
+        sub_sh_alpha = max(100, int(round(sh_alpha * 0.85)))
+        painter.setPen(QColor(sr, sg, sb, sub_sh_alpha))
+        for dx, dy in ((-1, 0), (1, 0), (0, 1), (0, 2)):
+            painter.drawText(sub_rect.translated(dx, dy), flags, self._sub_text)
+        painter.setPen(QColor(tr, tg, tb, sub_fg_alpha))
+        painter.drawText(sub_rect, flags, self._sub_text)
 
     def enterEvent(self, event: QEvent) -> None:
         self._hovered = True
@@ -288,6 +390,10 @@ class LyricsWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._lines: list[LyricLine] = []
+        self._romanized_lines: list[str] = []
+        self._romanized_computed: bool = False
+        self._raw_plain_lyrics: str = ""
+        self._romanization_mode: str = "dual"
         self._line_widgets: list[LyricLineLabel] = []
         self._active_index: int = -2  # sentinel so first update always applies
         self._manual_scroll_until: float = 0.0
@@ -498,15 +604,59 @@ class LyricsWidget(QWidget):
         if self._line_widgets:
             QTimer.singleShot(20, self._scroll_active_to_center)
 
+    def set_romanization_mode(self, mode: str) -> None:
+        norm = normalize_romanization_mode(mode)
+        if norm == self._romanization_mode:
+            return
+        self._romanization_mode = norm
+
+        if self._lines:
+            if norm != "off" and not self._romanized_computed:
+                self._romanized_lines = romanize_lines([ln.text for ln in self._lines])
+                self._romanized_computed = True
+            for idx, widget in enumerate(self._line_widgets):
+                rom = self._romanized_lines[idx] if idx < len(self._romanized_lines) else ""
+                widget.set_romanization(rom, norm)
+            cur_text, nxt_text = self.get_overlay_lines()
+            self.active_lines_changed.emit(cur_text, nxt_text)
+            QTimer.singleShot(20, self._scroll_active_to_center)
+        elif self._stack.currentIndex() == self._PAGE_PLAIN and self._raw_plain_lyrics:
+            self._render_plain_lyrics()
+
+    def _render_plain_lyrics(self) -> None:
+        raw_lines = self._raw_plain_lyrics.splitlines()
+        if self._romanization_mode == "off":
+            display = self._raw_plain_lyrics
+        else:
+            roms = romanize_lines(raw_lines)
+            out: list[str] = []
+            for orig, rom in zip(raw_lines, roms):
+                if not rom:
+                    out.append(orig)
+                elif self._romanization_mode == "replace":
+                    out.append(rom)
+                else:
+                    out.append(orig)
+                    out.append(f"  {rom}")
+            display = "\n".join(out)
+        self._plain_edit.setPlainText(display)
+
     def set_lyrics(self, result: LyricsResult) -> None:
         self._clear_synced_widgets()
         self._lines = []
+        self._romanized_lines = []
+        self._romanized_computed = False
+        self._raw_plain_lyrics = ""
         self._active_index = -2
         self._manual_scroll_until = 0.0
 
         if result.is_synced:
             self._lines = list(result.synced_lines)
-            for line in self._lines:
+            if self._romanization_mode != "off":
+                self._romanized_lines = romanize_lines([ln.text for ln in self._lines])
+                self._romanized_computed = True
+            for idx, line in enumerate(self._lines):
+                rom = self._romanized_lines[idx] if idx < len(self._romanized_lines) else ""
                 label = LyricLineLabel(
                     line,
                     self._synced_container,
@@ -516,6 +666,8 @@ class LyricsWidget(QWidget):
                     text_color_hex=self._text_color_hex,
                     transparent_mode=self._transparent_mode,
                     ui_scale=self._ui_scale,
+                    romanized_text=rom,
+                    romanization_mode=self._romanization_mode,
                 )
                 label.line_clicked.connect(self._on_line_clicked)
                 self._synced_layout.addWidget(label)
@@ -532,10 +684,11 @@ class LyricsWidget(QWidget):
             return
 
         if result.plain_lyrics.strip():
-            self._plain_edit.setPlainText(result.plain_lyrics.strip())
+            self._raw_plain_lyrics = result.plain_lyrics.strip()
+            self._render_plain_lyrics()
             self._plain_edit.verticalScrollBar().setValue(0)
             self._stack.setCurrentIndex(self._PAGE_PLAIN)
-            first_lines = [ln.strip() for ln in result.plain_lyrics.splitlines() if ln.strip()]
+            first_lines = [ln.strip() for ln in self._plain_edit.toPlainText().splitlines() if ln.strip()]
             first = first_lines[0] if first_lines else "Unsynced lyrics loaded"
             second = first_lines[1] if len(first_lines) > 1 else ""
             self.active_lines_changed.emit(first, second)
@@ -574,16 +727,25 @@ class LyricsWidget(QWidget):
             # Wait a tick after style change so geometry reflects the larger active font
             QTimer.singleShot(15, self._scroll_active_to_center)
 
+    def _overlay_line_at(self, idx: int) -> str:
+        if (
+            self._romanization_mode in ("dual", "replace")
+            and 0 <= idx < len(self._romanized_lines)
+            and self._romanized_lines[idx]
+        ):
+            return self._romanized_lines[idx]
+        return self._lines[idx].text or "♪"
+
     def get_overlay_lines(self) -> tuple[str, str]:
         """Return (current_line, next_line) for the compact 2-line gaming Overlay Mode."""
         if not self._lines:
             return ("", "")
         if self._active_index < 0:
-            first = self._lines[0].text or "♪"
+            first = self._overlay_line_at(0)
             return ("♪  •  •  •", first)
-        current = self._lines[self._active_index].text or "♪  •  •  •"
+        current = self._overlay_line_at(self._active_index) or "♪  •  •  •"
         if self._active_index + 1 < len(self._lines):
-            nxt = self._lines[self._active_index + 1].text or "♪"
+            nxt = self._overlay_line_at(self._active_index + 1)
         else:
             nxt = ""
         return (current, nxt)

@@ -64,6 +64,9 @@ jobs:
             --collect-all syncedlyrics `
             --collect-all windows_toasts `
             --collect-all winrt `
+            --collect-data pykakasi `
+            --collect-data pypinyin `
+            --collect-data anyascii `
             --exclude-module PySide6.QtWebEngineCore `
             --exclude-module PySide6.QtWebEngineWidgets `
             --exclude-module PySide6.QtWebEngineQuick `

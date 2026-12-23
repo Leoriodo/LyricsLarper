@@ -1463,6 +1463,7 @@ class MainWindow(QWidget):
         self._content_stack = QStackedWidget(self._full_body_wrap)
 
         self._lyrics_widget = LyricsWidget(self._content_stack)
+        self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
         self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=False, radius=20))
         self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
         self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
@@ -2661,6 +2662,10 @@ class MainWindow(QWidget):
         self._settings = settings.normalized()
         self._capture_duration = self._settings.capture_duration
         self._settings_store.save(self._settings)
+        self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
+        if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
+            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+            self._on_overlay_lines_changed(cur_line, nxt_line)
         self._tray_autospot_act.blockSignals(True)
         self._tray_autospot_act.setChecked(self._settings.auto_spot)
         self._tray_autospot_act.blockSignals(False)

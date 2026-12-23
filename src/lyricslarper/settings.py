@@ -142,6 +142,7 @@ class AppSettings:
     game_profiles: list[dict[str, Any]] = field(default_factory=list)
     vocal_fallback_enabled: bool = True
     vocal_model_size: str = "small"  # "tiny", "base", "small"
+    romanization_mode: str = "dual"  # "off", "dual", "replace"
     normal_geometry: Optional[list[int]] = None  # [x, y, w, h]
     overlay_position: Optional[list[int]] = None  # [x, y]
 
@@ -192,6 +193,10 @@ class AppSettings:
         if model_size not in ("tiny", "base", "small"):
             model_size = "small"
 
+        rom_mode = (self.romanization_mode or "dual").strip().lower()
+        if rom_mode not in ("off", "dual", "replace"):
+            rom_mode = "dual"
+
         try:
             dur = round(max(4.0, min(12.0, float(self.capture_duration))), 1)
         except (TypeError, ValueError):
@@ -230,6 +235,7 @@ class AppSettings:
             game_profiles=norm_profiles,
             vocal_fallback_enabled=bool(self.vocal_fallback_enabled),
             vocal_model_size=model_size,
+            romanization_mode=rom_mode,
             normal_geometry=norm_geom,
             overlay_position=ov_pos,
         )
@@ -261,6 +267,7 @@ class AppSettings:
             game_profiles=raw_profiles,
             vocal_fallback_enabled=bool(data.get("vocal_fallback_enabled", True)),
             vocal_model_size=str(data.get("vocal_model_size", "small")),
+            romanization_mode=str(data.get("romanization_mode", "dual")),
             normal_geometry=data.get("normal_geometry"),
             overlay_position=data.get("overlay_position"),
         ).normalized()
