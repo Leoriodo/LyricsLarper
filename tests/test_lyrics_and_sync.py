@@ -226,3 +226,26 @@ class TestSyncTimingMath:
         assert format_timestamp(5.8) == "0:05"
         assert format_timestamp(65.2) == "1:05"
         assert format_timestamp(600.0) == "10:00"
+
+
+class TestLrclibTeaserRejection:
+    def test_picks_full_album_track_over_85s_teaser_and_truncated_200s_entry(self) -> None:
+        from lyricslarper.lyrics import _pick_best_lrclib_candidate
+
+        teaser_lrc = "\n".join(f"[00:{i:02d}.00] Teaser line {i}" for i in range(1, 25)) + "\n[01:24.00] End"
+        full_lrc = "\n".join(
+            f"[{ (i * 3) // 60:02d}:{(i * 3) % 60:02d}.00] Full line {i}" for i in range(60)
+        )
+
+        candidates = [
+            {"id": 1, "duration": 85.0, "syncedLyrics": teaser_lrc},
+            {"id": 2, "duration": 200.8, "syncedLyrics": teaser_lrc},  # truncated lyrics tagged 200.8s!
+            {"id": 3, "duration": 197.0, "syncedLyrics": full_lrc},
+        ]
+
+        # Both without duration (Shazam audio) and with duration=197s (SMTC), must pick id=3
+        best_no_dur = _pick_best_lrclib_candidate(candidates, duration_sec=None)
+        assert best_no_dur is not None and best_no_dur["id"] == 3
+
+        best_with_dur = _pick_best_lrclib_candidate(candidates, duration_sec=197.0)
+        assert best_with_dur is not None and best_with_dur["id"] == 3

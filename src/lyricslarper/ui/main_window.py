@@ -910,16 +910,51 @@ class SmtcResolveWorker(QThread):
             return
 
         smtc_end = float(active_info.end_sec or 0.0)
-        # Duration mismatch guard: catches YouTube music videos with long non-music intros/outros
-        if smtc_end > 0.0 and track.duration_sec and abs(smtc_end - track.duration_sec) > 8.0:
-            logger.info(
-                "SMTC duration mismatch (player=%.1fs vs studio=%.1fs) for %s — falling back to audio",
-                smtc_end,
-                track.duration_sec,
-                track.display_name,
+        # Duration mismatch guard: first retry LRCLIB with the player's actual duration
+        # (fixes songs where LRCLIB's default /api/get entry is an 85s teaser instead of the 3:17 album track!).
+        # If LRCLIB's best matched record STILL differs by >8s (e.g., YouTube video with a cinematic intro),
+        # fall back to audio fingerprinting to measure the true intro offset.
+        matched_dur = lyrics.duration_sec or track.duration_sec
+        if smtc_end > 0.0 and matched_dur and abs(smtc_end - matched_dur) > 8.0:
+            retry_track = TrackInfo(
+                title=track.title,
+                artist=track.artist,
+                album=track.album,
+                duration_sec=smtc_end,
+                provider=track.provider,
             )
-            self.fallback_to_audio.emit("Video/studio duration differs — audio syncing")
-            return
+            try:
+                retry_lyrics, _ = fetcher.fetch_fast_lrclib(retry_track, use_cache=False)
+            except Exception:
+                retry_lyrics = LyricsResult(source="none")
+            retry_dur = retry_lyrics.duration_sec
+            if (
+                retry_lyrics.is_synced
+                and retry_dur is not None
+                and abs(smtc_end - retry_dur) <= 8.0
+            ):
+                lyrics = retry_lyrics
+                track.duration_sec = retry_dur
+                matched_dur = retry_dur
+                from ..lyrics import get_shared_lyrics_cache
+
+                get_shared_lyrics_cache().put(
+                    track.title, track.artist, lyrics, duration_sec=retry_dur
+                )
+                logger.info(
+                    "SMTC duration retry matched exact studio track (%.1fs) for %s",
+                    retry_dur,
+                    track.display_name,
+                )
+            else:
+                logger.info(
+                    "SMTC duration mismatch (player=%.1fs vs studio=%.1fs) for %s — falling back to audio",
+                    smtc_end,
+                    matched_dur,
+                    track.display_name,
+                )
+                self.fallback_to_audio.emit("Video/studio duration differs — audio syncing")
+                return
 
         if not lyrics.has_lyrics and not lyrics.instrumental:
             # If SMTC has structured music-service metadata (album + duration), we ALREADY know

@@ -32,6 +32,7 @@ class LyricsResult:
     plain_lyrics: str = ""
     source: str = ""
     instrumental: bool = False
+    duration_sec: Optional[float] = None
     romanized_lines: Optional[list[str]] = None
 
     @property

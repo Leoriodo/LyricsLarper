@@ -163,14 +163,15 @@ class LyricsCache:
                 for item in raw_lines
                 if isinstance(item, (list, tuple)) and len(item) >= 2
             ]
+            dur = entry.get("duration_sec")
+            duration_sec = float(dur) if isinstance(dur, (int, float)) else None
             result = LyricsResult(
                 synced_lines=synced_lines,
                 plain_lyrics=str(entry.get("plain_lyrics") or ""),
                 source=str(entry.get("source") or "LRCLIB"),
                 instrumental=bool(entry.get("instrumental", False)),
+                duration_sec=duration_sec,
             )
-            dur = entry.get("duration_sec")
-            duration_sec = float(dur) if isinstance(dur, (int, float)) else None
             return (result, duration_sec)
 
     def put_miss(self, title: str, artist: str) -> None:
@@ -329,6 +330,8 @@ def extract_lyrics_from_lrclib_payload(payload: dict[str, Any]) -> LyricsResult:
     instrumental = bool(payload.get("instrumental", False))
     synced_raw = payload.get("syncedLyrics") or ""
     plain_raw = (payload.get("plainLyrics") or "").strip()
+    raw_dur = payload.get("duration")
+    dur_sec = float(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
 
     synced_lines = parse_lrc(synced_raw) if synced_raw else []
     return LyricsResult(
@@ -336,26 +339,54 @@ def extract_lyrics_from_lrclib_payload(payload: dict[str, Any]) -> LyricsResult:
         plain_lyrics=plain_raw,
         source="lrclib",
         instrumental=instrumental,
+        duration_sec=dur_sec,
     )
+
+
+def _synced_lyrics_span_ok(
+    synced_lines: list[LyricLine],
+    duration_sec: Optional[float],
+) -> bool:
+    """Return False when synced lyrics stop far too early (e.g., an 85s teaser tagged as 200s)."""
+    if len(synced_lines) < 3:
+        return False
+    if duration_sec is not None and duration_sec >= 120.0:
+        last_ts = synced_lines[-1].time_sec
+        if last_ts < duration_sec * 0.55:
+            return False
+    return True
 
 
 def _pick_best_lrclib_candidate(
     candidates: list[dict[str, Any]],
     duration_sec: Optional[float] = None,
 ) -> Optional[dict[str, Any]]:
-    """Choose the best match from LRCLIB /api/search results."""
+    """Choose the best match from LRCLIB /api/search results, rejecting truncated teasers."""
     if not candidates:
         return None
 
-    def score(item: dict[str, Any]) -> tuple[int, int, float]:
-        has_synced = 1 if (item.get("syncedLyrics") or "").strip() else 0
+    def score(item: dict[str, Any]) -> tuple[int, int, int, float, int, int]:
+        synced_raw = (item.get("syncedLyrics") or "").strip()
+        has_synced = 1 if synced_raw else 0
         has_plain = 1 if (item.get("plainLyrics") or "").strip() else 0
-        item_dur = item.get("duration")
-        if duration_sec is not None and isinstance(item_dur, (int, float)):
-            dur_penalty = -abs(float(item_dur) - float(duration_sec))
+        item_dur_raw = item.get("duration")
+        item_dur = float(item_dur_raw) if isinstance(item_dur_raw, (int, float)) and item_dur_raw > 0 else None
+
+        parsed_lines = parse_lrc(synced_raw) if synced_raw else []
+        line_count = len(parsed_lines)
+        target_dur = duration_sec if duration_sec is not None else item_dur
+        full_cov = 1 if (has_synced and _synced_lyrics_span_ok(parsed_lines, target_dur)) else 0
+
+        if duration_sec is not None and item_dur is not None:
+            diff = abs(item_dur - float(duration_sec))
+            dur_close = 1 if diff <= 12.0 else 0
+            dur_score = -diff
         else:
-            dur_penalty = 0.0
-        return (has_synced, has_plain, dur_penalty)
+            # Without a known duration, prefer full-length album tracks (>=115s) over 60–95s teasers/snippets
+            dur_close = 1 if (item_dur is not None and item_dur >= 115.0 and line_count >= 15) else 0
+            dur_score = float(min(line_count, 120))
+
+        return (has_synced, full_cov, dur_close, dur_score, line_count, has_plain)
 
     best = max(candidates, key=score)
     if (
@@ -412,15 +443,31 @@ class LyricsFetcher:
             cached = cache.get(track.title, track.artist)
             if cached is not None:
                 cached_res, cached_dur = cached
-                if track.duration_sec is None and cached_dur is not None:
-                    track.duration_sec = cached_dur
-                logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
-                return cached_res, True
+                dur_mismatch = (
+                    track.duration_sec is not None
+                    and cached_dur is not None
+                    and abs(cached_dur - track.duration_sec) > 12.0
+                )
+                truncated_cache = (
+                    track.duration_sec is not None
+                    and cached_res.is_synced
+                    and not _synced_lyrics_span_ok(cached_res.synced_lines, track.duration_sec)
+                )
+                if not dur_mismatch and not truncated_cache:
+                    if track.duration_sec is None and cached_dur is not None:
+                        track.duration_sec = cached_dur
+                    logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
+                    return cached_res, True
 
         lrclib_result = self._fetch_from_lrclib(track)
         if lrclib_result and (lrclib_result.has_lyrics or lrclib_result.instrumental):
             if use_cache and cache is not None:
-                cache.put(track.title, track.artist, lrclib_result, duration_sec=track.duration_sec)
+                cache.put(
+                    track.title,
+                    track.artist,
+                    lrclib_result,
+                    duration_sec=lrclib_result.duration_sec or track.duration_sec,
+                )
             return lrclib_result, False
         return LyricsResult(source="none"), False
 
@@ -437,14 +484,30 @@ class LyricsFetcher:
             cached = cache.get(track.title, track.artist)
             if cached is not None:
                 cached_res, cached_dur = cached
-                if track.duration_sec is None and cached_dur is not None:
-                    track.duration_sec = cached_dur
-                logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
-                return cached_res
+                dur_mismatch = (
+                    track.duration_sec is not None
+                    and cached_dur is not None
+                    and abs(cached_dur - track.duration_sec) > 12.0
+                )
+                truncated_cache = (
+                    track.duration_sec is not None
+                    and cached_res.is_synced
+                    and not _synced_lyrics_span_ok(cached_res.synced_lines, track.duration_sec)
+                )
+                if not dur_mismatch and not truncated_cache:
+                    if track.duration_sec is None and cached_dur is not None:
+                        track.duration_sec = cached_dur
+                    logger.info("Lyrics cache hit for %s (%s)", track.display_name, cached_res.source)
+                    return cached_res
 
         def _store_and_return(res: LyricsResult) -> LyricsResult:
             if use_cache and cache is not None and (res.has_lyrics or res.instrumental):
-                cache.put(track.title, track.artist, res, duration_sec=track.duration_sec)
+                cache.put(
+                    track.title,
+                    track.artist,
+                    res,
+                    duration_sec=res.duration_sec or track.duration_sec,
+                )
             return res
 
         lrclib_result = self._fetch_from_lrclib(track)
@@ -538,6 +601,7 @@ class LyricsFetcher:
         amp_artist = re.sub(r"\s+y\s+", " & ", cleaned_artist, flags=re.IGNORECASE)
         lead_artist = re.split(r"\s*(?:&|\by\b)\s*", cleaned_artist, maxsplit=1, flags=re.IGNORECASE)[0].strip()
         plain_fallback: Optional[LyricsResult] = None
+        short_synced_fallback: Optional[LyricsResult] = None
 
         owns_client = self._shared_lrclib_client is None
         client = (
@@ -586,10 +650,34 @@ class LyricsFetcher:
                     data = resp.json()
                     if isinstance(data, dict):
                         result = extract_lyrics_from_lrclib_payload(data)
-                        if track.duration_sec is None and isinstance(data.get("duration"), (int, float)):
-                            track.duration_sec = float(data["duration"])
-                        if result.is_synced or result.instrumental:
+                        rec_dur = result.duration_sec
+                        if result.instrumental:
+                            if track.duration_sec is None and rec_dur is not None:
+                                track.duration_sec = rec_dur
                             return result
+                        if result.is_synced:
+                            # Guard against LRCLIB /api/get returning an 85s teaser or truncated entry
+                            # instead of the full album track; fall through to /api/search to verify!
+                            suspicious_short = (
+                                track.duration_sec is None
+                                and rec_dur is not None
+                                and rec_dur < 115.0
+                            )
+                            dur_off = (
+                                track.duration_sec is not None
+                                and rec_dur is not None
+                                and abs(rec_dur - track.duration_sec) > 10.0
+                            )
+                            bad_span = not _synced_lyrics_span_ok(
+                                result.synced_lines, track.duration_sec or rec_dur
+                            )
+                            if suspicious_short or dur_off or bad_span:
+                                if short_synced_fallback is None:
+                                    short_synced_fallback = result
+                            else:
+                                if track.duration_sec is None and rec_dur is not None:
+                                    track.duration_sec = rec_dur
+                                return result
                         if result.has_lyrics and plain_fallback is None:
                             plain_fallback = result
 
@@ -615,12 +703,17 @@ class LyricsFetcher:
                         best = _pick_best_lrclib_candidate(candidates, track.duration_sec)
                         if best:
                             result = extract_lyrics_from_lrclib_payload(best)
-                            if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
-                                track.duration_sec = float(best["duration"])
                             if result.is_synced:
+                                if track.duration_sec is None and result.duration_sec is not None:
+                                    track.duration_sec = result.duration_sec
                                 return result
                             if result.has_lyrics and plain_fallback is None:
                                 plain_fallback = result
+
+            if short_synced_fallback is not None:
+                if track.duration_sec is None and short_synced_fallback.duration_sec is not None:
+                    track.duration_sec = short_synced_fallback.duration_sec
+                return short_synced_fallback
 
             # 3. Free-text query fallback via /api/search?q=...
             query = f"{cleaned_artist} {cleaned_title}".strip()
