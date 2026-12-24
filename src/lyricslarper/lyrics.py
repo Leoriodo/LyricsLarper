@@ -18,7 +18,7 @@ import httpx
 
 from . import APP_USER_AGENT
 from .history import get_app_data_dir
-from .models import LyricLine, LyricsResult, TrackInfo, format_timestamp
+from .models import LyricLine, LyricWord, LyricsResult, TrackInfo, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,8 @@ LYRICS_OVH_BASE_URL = "https://api.lyrics.ovh/v1"
 
 # Matches LRC timestamps like [01:23.45], [1:23.456], [01:23:45], or [01:23]
 _TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+# Matches Enhanced LRC inline word timestamps like <01:23.45>
+_ENHANCED_WORD_RE = re.compile(r"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>")
 # Matches LRC global offset metadata tag, e.g. [offset:+500] or [offset:-250]
 _OFFSET_TAG_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 
@@ -158,11 +160,20 @@ class LyricsCache:
                 return (LyricsResult(source="none"), None)
             entry["ts"] = time.time()
             raw_lines = entry.get("synced_lines") or []
-            synced_lines = [
-                LyricLine(time_sec=float(item[0]), text=str(item[1]))
-                for item in raw_lines
-                if isinstance(item, (list, tuple)) and len(item) >= 2
-            ]
+            synced_lines = []
+            for item in raw_lines:
+                if not isinstance(item, (list, tuple)) or len(item) < 2:
+                    continue
+                words: tuple[LyricWord, ...] = ()
+                if len(item) >= 3 and isinstance(item[2], list):
+                    words = tuple(
+                        LyricWord(time_sec=float(w[0]), text=str(w[1]))
+                        for w in item[2]
+                        if isinstance(w, (list, tuple)) and len(w) >= 2
+                    )
+                synced_lines.append(
+                    LyricLine(time_sec=float(item[0]), text=str(item[1]), words=words)
+                )
             dur = entry.get("duration_sec")
             duration_sec = float(dur) if isinstance(dur, (int, float)) else None
             result = LyricsResult(
@@ -207,7 +218,14 @@ class LyricsCache:
                 "source": result.source,
                 "instrumental": bool(result.instrumental),
                 "plain_lyrics": result.plain_lyrics,
-                "synced_lines": [[ln.time_sec, ln.text] for ln in result.synced_lines],
+                "synced_lines": [
+                    (
+                        [ln.time_sec, ln.text, [[w.time_sec, w.text] for w in ln.words]]
+                        if ln.words
+                        else [ln.time_sec, ln.text]
+                    )
+                    for ln in result.synced_lines
+                ],
                 "duration_sec": float(duration_sec) if duration_sec is not None else None,
             }
             if len(store) > self._max_entries:
@@ -263,11 +281,45 @@ class LyricsCandidate:
         return f"[{badge}] {self.title} — {self.artist}{album}{dur}"
 
 
+def _parse_enhanced_words(
+    raw_text: str,
+    line_time: float,
+    global_offset_sec: float,
+) -> tuple[str, tuple[LyricWord, ...]]:
+    """Parse Enhanced LRC ``<mm:ss.xx>word`` inline tags into clean text + timed word tuple."""
+    matches = list(_ENHANCED_WORD_RE.finditer(raw_text))
+    if not matches:
+        return raw_text.strip(), ()
+
+    words: list[LyricWord] = []
+    # Optional untagged prefix before the first <mm:ss.xx>
+    prefix = raw_text[: matches[0].start()]
+    if prefix.strip():
+        words.append(LyricWord(time_sec=round(max(0.0, line_time - global_offset_sec), 4), text=prefix.strip()))
+
+    for idx, m in enumerate(matches):
+        minutes = int(m.group(1))
+        seconds = int(m.group(2))
+        frac_str = m.group(3)
+        frac_sec = int(frac_str) / (10 ** len(frac_str)) if frac_str else 0.0
+        wt = max(0.0, minutes * 60.0 + seconds + frac_sec - global_offset_sec)
+        seg_start = m.end()
+        seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        seg = raw_text[seg_start:seg_end]
+        if seg:
+            words.append(LyricWord(time_sec=round(wt, 4), text=seg))
+
+    clean_text = _ENHANCED_WORD_RE.sub("", raw_text)
+    clean_text = re.sub(r"\s{2,}", " ", clean_text).strip()
+    return clean_text, tuple(words)
+
+
 def parse_lrc(lrc_text: str) -> list[LyricLine]:
     """Parse an LRC string into a chronologically sorted list of ``LyricLine`` items.
 
     Supports:
     - ``[mm:ss.xx]``, ``[mm:ss.xxx]``, ``[mm:ss.x]``, ``[mm:ss:xx]``, and ``[mm:ss]``
+    - Enhanced LRC inline word-level timestamps ``<mm:ss.xx>word``
     - Multiple timestamps on a single line (e.g., repeated chorus lines)
     - ``[offset:±ms]`` global offset tag (positive values shift lyrics earlier)
     - Skipping non-timestamped metadata tags (``[ar:...]``, ``[ti:...]``, etc.)
@@ -276,7 +328,7 @@ def parse_lrc(lrc_text: str) -> list[LyricLine]:
         return []
 
     global_offset_sec = 0.0
-    raw_entries: list[tuple[float, int, str]] = []
+    raw_entries: list[tuple[float, int, str, tuple[LyricWord, ...]]] = []
     order_counter = 0
 
     for raw_line in lrc_text.splitlines():
@@ -296,7 +348,7 @@ def parse_lrc(lrc_text: str) -> list[LyricLine]:
         if not matches:
             continue
 
-        lyric_text = _TIMESTAMP_RE.sub("", line).strip()
+        raw_lyric_text = _TIMESTAMP_RE.sub("", line).strip()
 
         for m in matches:
             minutes = int(m.group(1))
@@ -304,23 +356,24 @@ def parse_lrc(lrc_text: str) -> list[LyricLine]:
             frac_str = m.group(3)
             frac_sec = int(frac_str) / (10 ** len(frac_str)) if frac_str else 0.0
             raw_time = minutes * 60.0 + seconds + frac_sec
-            raw_entries.append((raw_time, order_counter, lyric_text))
+            lyric_text, words = _parse_enhanced_words(raw_lyric_text, raw_time, global_offset_sec)
+            raw_entries.append((raw_time, order_counter, lyric_text, words))
             order_counter += 1
 
     # Apply global offset (LRC spec: positive offset makes lyrics appear earlier)
-    parsed: list[tuple[float, int, str]] = []
-    for raw_time, idx, text in raw_entries:
+    parsed: list[tuple[float, int, str, tuple[LyricWord, ...]]] = []
+    for raw_time, idx, text, words in raw_entries:
         adjusted_time = max(0.0, raw_time - global_offset_sec)
-        parsed.append((adjusted_time, idx, text))
+        parsed.append((adjusted_time, idx, text, words))
 
     parsed.sort(key=lambda item: (item[0], item[1]))
 
     # Collapse consecutive empty instrumental markers so timestamps stay clean
     result: list[LyricLine] = []
-    for t, _, text in parsed:
+    for t, _, text, words in parsed:
         if not text and result and not result[-1].text:
             continue
-        result.append(LyricLine(time_sec=round(t, 4), text=text))
+        result.append(LyricLine(time_sec=round(t, 4), text=text, words=words))
 
     return result
 

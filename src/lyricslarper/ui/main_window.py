@@ -128,7 +128,9 @@ from ..theme import (
     hex_to_rgb,
     normalize_font_family,
     normalize_hex_color,
+    normalize_optional_hex_color,
 )
+from ..translator import precompute_translation, translate_lines
 from .history_panel import HistoryPanel
 from .icons import IconButton, render_vector_icon
 from .lyrics_picker_panel import LyricsPickerPanel
@@ -320,9 +322,12 @@ class OverlayLyricsCanvas(QWidget):
         self._font_family: str = ""
         self._text_color_hex: str = "#FFFFFF"
         self._accent_hex: str = "#38BDF8"
+        self._karaoke_color_hex: str = ""
         self._transparent_mode: bool = False
         self._karaoke_sweep: bool = True
         self._karaoke_progress: float = 0.0
+        self._layout_cache_key: Optional[tuple] = None
+        self._layout_cache_val: Optional[tuple] = None
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -333,12 +338,14 @@ class OverlayLyricsCanvas(QWidget):
         size = max(15, min(26, int(lyric_font_size)))
         if size != self._base_font_size:
             self._base_font_size = size
+            self._layout_cache_key = None
             self.update()
 
     def set_font_family(self, font_family: str) -> None:
         cleaned = normalize_font_family(font_family)
         if cleaned != self._font_family:
             self._font_family = cleaned
+            self._layout_cache_key = None
             self.update()
 
     def set_text_color(self, hex_color: str) -> None:
@@ -351,6 +358,12 @@ class OverlayLyricsCanvas(QWidget):
         cleaned = normalize_hex_color(hex_color, "#38BDF8")
         if cleaned != self._accent_hex:
             self._accent_hex = cleaned
+            self.update()
+
+    def set_karaoke_color(self, hex_color: str) -> None:
+        cleaned = normalize_optional_hex_color(hex_color)
+        if cleaned != self._karaoke_color_hex:
+            self._karaoke_color_hex = cleaned
             self.update()
 
     def set_transparent_mode(self, enabled: bool) -> None:
@@ -389,18 +402,15 @@ class OverlayLyricsCanvas(QWidget):
             return False
         self._current_text = cur
         self._next_text = nxt
+        self._layout_cache_key = None
         self.update()
         return True
 
-    def paintEvent(self, _event) -> None:
-        w = self.width()
-        h = self.height()
-        if w <= 8 or h <= 8:
-            return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    def _get_cached_layout(self, w: int, h: int) -> tuple[QFont, QFont, QRect, Optional[QRect], str]:
+        """Cache fitted font sizes, bounding rects, and elided next line across 40ms sweep ticks."""
+        key = (self._current_text, self._next_text, w, h, self._font_family, self._base_font_size)
+        if key == self._layout_cache_key and self._layout_cache_val is not None:
+            return self._layout_cache_val
 
         pad_x = 6
         avail_w = max(40, w - 2 * pad_x)
@@ -418,7 +428,6 @@ class OverlayLyricsCanvas(QWidget):
         gap = 4 if has_next else 0
         max_cur_h = max(22, h - next_h - gap - 4)
 
-        # Pick largest crisp pixel size that fits cleanly inside max_cur_h without clipping
         cur_font = self._make_font()
         cur_font.setWeight(QFont.Weight.Bold)
         wrap_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
@@ -434,6 +443,30 @@ class OverlayLyricsCanvas(QWidget):
         cur_draw_h = min(chosen_cur_h + 2, max_cur_h)
         total_h = cur_draw_h + gap + next_h
         top_y = max(0, (h - total_h) // 2)
+        cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
+        if has_next:
+            elided_next = next_fm.elidedText(self._next_text, Qt.TextElideMode.ElideRight, avail_w)
+            nxt_rect: Optional[QRect] = QRect(pad_x, top_y + cur_draw_h + gap, avail_w, next_h)
+        else:
+            elided_next = ""
+            nxt_rect = None
+
+        val = (cur_font, next_font, cur_rect, nxt_rect, elided_next)
+        self._layout_cache_key = key
+        self._layout_cache_val = val
+        return val
+
+    def paintEvent(self, _event) -> None:
+        w = self.width()
+        h = self.height()
+        if w <= 8 or h <= 8:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        cur_font, next_font, cur_rect, nxt_rect, elided_next = self._get_cached_layout(w, h)
 
         tr, tg, tb = hex_to_rgb(self._text_color_hex)
         luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
@@ -441,12 +474,14 @@ class OverlayLyricsCanvas(QWidget):
 
         # Draw active lyric line (with karaoke sweep highlight and/or transparent outline)
         painter.setFont(cur_font)
-        cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
         cur_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
         sh_offsets = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2))
         if self._karaoke_sweep and self._karaoke_progress > 0.0:
             unsung_col, sung_col = compute_karaoke_colors(
-                self._text_color_hex, self._accent_hex, self._transparent_mode
+                self._text_color_hex,
+                self._accent_hex,
+                self._transparent_mode,
+                self._karaoke_color_hex,
             )
             sh_col = QColor(sr, sg, sb, 220) if self._transparent_mode else None
             draw_karaoke_wrapped_text(
@@ -469,10 +504,8 @@ class OverlayLyricsCanvas(QWidget):
             painter.drawText(cur_rect, cur_flags, self._current_text)
 
         # Draw upcoming lyric line (elided cleanly to 1 line so it never overflows)
-        if has_next:
+        if nxt_rect is not None and elided_next:
             painter.setFont(next_font)
-            elided_next = next_fm.elidedText(self._next_text, Qt.TextElideMode.ElideRight, avail_w)
-            nxt_rect = QRect(pad_x, top_y + cur_draw_h + gap, avail_w, next_h)
             nxt_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             if self._transparent_mode:
                 painter.setPen(QColor(sr, sg, sb, 200))
@@ -665,6 +698,7 @@ class IdentifyWorker(QThread):
         duration_sec: float,
         process_name: str = "Discord.exe",
         recognition_config: Optional[RecognitionConfig] = None,
+        translation_target: str = "off",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -672,6 +706,7 @@ class IdentifyWorker(QThread):
         self._duration_sec = duration_sec
         self._process_name = process_name or "Discord.exe"
         self._recognition_config = recognition_config or RecognitionConfig()
+        self._translation_target = translation_target or "off"
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -807,7 +842,8 @@ class IdentifyWorker(QThread):
 
             def _fetch_lyrics() -> LyricsResult:
                 res = pre_lyrics if pre_lyrics is not None else LyricsFetcher().fetch(track)
-                return precompute_romanization(res)
+                precompute_romanization(res)
+                return precompute_translation(res, self._translation_target)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 art_fut = pool.submit(_fetch_art)
@@ -856,11 +892,13 @@ class HistoryLyricsWorker(QThread):
         self,
         track: TrackInfo,
         fetch_lyrics: bool = True,
+        translation_target: str = "off",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._track = track
         self._fetch_lyrics = fetch_lyrics
+        self._translation_target = translation_target or "off"
 
     def run(self) -> None:
         art_url = self._track.cover_art_url
@@ -874,7 +912,28 @@ class HistoryLyricsWorker(QThread):
                 self.cover_art_loaded.emit(art)
         if self._fetch_lyrics:
             lyrics = precompute_romanization(LyricsFetcher().fetch(self._track))
+            precompute_translation(lyrics, self._translation_target)
             self.lyrics_loaded.emit(lyrics)
+
+
+class TranslateLyricsWorker(QThread):
+    """Lightweight background worker for on-demand live translation when user changes language."""
+
+    translated_ready = Signal(str, list)  # (target_lang, list[str])
+
+    def __init__(
+        self,
+        lines: list[str],
+        target_lang: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._lines = list(lines)
+        self._target_lang = target_lang
+
+    def run(self) -> None:
+        translated = translate_lines(self._lines, self._target_lang)
+        self.translated_ready.emit(self._target_lang, translated)
 
 
 class SmtcResolveWorker(QThread):
@@ -895,11 +954,13 @@ class SmtcResolveWorker(QThread):
         self,
         observer: WindowsMediaObserver,
         session_info: SmtcSessionInfo,
+        translation_target: str = "off",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._observer = observer
         self._info = session_info
+        self._translation_target = translation_target or "off"
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -1064,6 +1125,7 @@ class SmtcResolveWorker(QThread):
             return
 
         precompute_romanization(lyrics)
+        precompute_translation(lyrics, self._translation_target)
         track.match_offset = round(live_pos, 3)
         logger.info(
             "SMTC instant resolve (0 Shazam calls): %s @ %.2fs (%s)",
@@ -1156,6 +1218,7 @@ class MainWindow(QWidget):
         self._smtc_resolve_worker: Optional[SmtcResolveWorker] = None
         self._smtc_fallback_pending: bool = False
         self._history_worker: Optional[HistoryLyricsWorker] = None
+        self._translate_worker: Optional[TranslateLyricsWorker] = None
         self._current_track: Optional[TrackInfo] = None
         self._capture_started_at: float = 0.0
         self._user_nudge_sec: float = 0.0
@@ -1549,6 +1612,7 @@ class MainWindow(QWidget):
 
         self._lyrics_widget = LyricsWidget(self._content_stack)
         self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
+        self._lyrics_widget.set_translation_target(self._settings.translation_target)
         self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=False, radius=20))
         self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
         self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
@@ -2771,6 +2835,8 @@ class MainWindow(QWidget):
         self._capture_duration = self._settings.capture_duration
         self._settings_store.save(self._settings)
         self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
+        if self._lyrics_widget.set_translation_target(self._settings.translation_target):
+            self._start_live_translation(self._settings.translation_target)
         if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
             cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
             self._on_overlay_lines_changed(cur_line, nxt_line)
@@ -2891,6 +2957,8 @@ class MainWindow(QWidget):
             self._smtc_resolve_worker.wait(1500)
         if self._history_worker is not None and self._history_worker.isRunning():
             self._history_worker.wait(1500)
+        if self._translate_worker is not None and self._translate_worker.isRunning():
+            self._translate_worker.wait(1000)
         if hasattr(self, "_lyrics_picker_panel"):
             self._lyrics_picker_panel.shutdown()
         if hasattr(self, "_settings_panel"):
@@ -2994,6 +3062,8 @@ class MainWindow(QWidget):
             self._current_track.duration_sec = candidate.duration_sec
 
         self._lyrics_widget.set_lyrics(candidate.result)
+        if self._lyrics_widget.set_translation_target(self._settings.translation_target):
+            self._start_live_translation(self._settings.translation_target)
         self._act_copy_lyrics.setEnabled(candidate.result.has_lyrics)
         self.set_active_view(self._VIEW_LYRICS)
         if same_track:
@@ -3095,7 +3165,11 @@ class MainWindow(QWidget):
         if self._history_worker is not None and self._history_worker.isRunning():
             self._history_worker.wait(500)
 
-        worker = HistoryLyricsWorker(track, parent=self)
+        worker = HistoryLyricsWorker(
+            track,
+            translation_target=self._settings.translation_target,
+            parent=self,
+        )
         worker.cover_art_loaded.connect(self._on_cover_art_loaded)
         worker.lyrics_loaded.connect(self._on_history_lyrics_loaded)
         worker.finished.connect(lambda: setattr(self, "_history_worker", None))
@@ -3127,6 +3201,20 @@ class MainWindow(QWidget):
         self._history_store.clear()
         self._history_panel.set_entries([])
         self._set_status("Song history cleared")
+
+    def _start_live_translation(self, target_lang: str) -> None:
+        lines = self._lyrics_widget.get_synced_line_texts()
+        if not lines or target_lang == "off":
+            return
+        worker = TranslateLyricsWorker(lines, target_lang, parent=self)
+        worker.translated_ready.connect(self._lyrics_widget.apply_translated_lines)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_translate_worker", None)
+            if self._translate_worker is w
+            else None
+        )
+        self._translate_worker = worker
+        worker.start()
 
     def _flush_theme_save(self) -> None:
         self._theme_store.save(self._theme_config)
@@ -3165,6 +3253,7 @@ class MainWindow(QWidget):
             cfg.lyric_text_color,
             cfg.lyrics_only_transparent,
             cfg.karaoke_sweep,
+            cfg.karaoke_color,
             self._ui_scale,
         )
         if lyric_style_key != self._last_lyric_style_key:
@@ -3177,6 +3266,7 @@ class MainWindow(QWidget):
                 transparent_mode=cfg.lyrics_only_transparent,
                 ui_scale=self._ui_scale,
                 karaoke_sweep=cfg.karaoke_sweep,
+                karaoke_color_hex=cfg.karaoke_color,
             )
 
         self._settings_panel.set_theme_config(cfg)
@@ -3198,6 +3288,7 @@ class MainWindow(QWidget):
         self._overlay_canvas.set_font_family(cfg.lyric_font_family)
         self._overlay_canvas.set_text_color(cfg.lyric_text_color)
         self._overlay_canvas.set_accent_color(cfg.accent_color)
+        self._overlay_canvas.set_karaoke_color(cfg.karaoke_color)
         self._overlay_canvas.set_transparent_mode(cfg.lyrics_only_transparent)
         self._overlay_canvas.set_karaoke_sweep(cfg.karaoke_sweep)
         if self._overlay_mode:
@@ -3244,7 +3335,12 @@ class MainWindow(QWidget):
         self._smtc_fallback_pending = False
         self._set_listening_visuals(True)
         self._set_status(f"Syncing {session_info.title}...")
-        resolver = SmtcResolveWorker(observer, session_info, parent=self)
+        resolver = SmtcResolveWorker(
+            observer,
+            session_info,
+            translation_target=self._settings.translation_target,
+            parent=self,
+        )
         resolver.preview_ready.connect(self._on_smtc_preview_ready)
         resolver.resolved.connect(self._on_smtc_resolved)
         resolver.fallback_to_audio.connect(self._on_smtc_resolve_fallback)
@@ -3298,6 +3394,7 @@ class MainWindow(QWidget):
             duration_sec=self._capture_duration,
             process_name=self._target_process,
             recognition_config=RecognitionConfig.from_settings(self._settings),
+            translation_target=self._settings.translation_target,
             parent=self,
         )
         worker.stage_changed.connect(self._set_status)

@@ -17,11 +17,20 @@ class AudioSourceMode(str, Enum):
 
 
 @dataclass(frozen=True)
-class LyricLine:
-    """A single timestamped line from an LRC file."""
+class LyricWord:
+    """A single word/segment timestamp inside an Enhanced LRC line (<mm:ss.xx>word)."""
 
     time_sec: float
     text: str
+
+
+@dataclass(frozen=True)
+class LyricLine:
+    """A single timestamped line from an LRC file (with optional word-level timing)."""
+
+    time_sec: float
+    text: str
+    words: tuple[LyricWord, ...] = ()
 
 
 @dataclass
@@ -34,6 +43,8 @@ class LyricsResult:
     instrumental: bool = False
     duration_sec: Optional[float] = None
     romanized_lines: Optional[list[str]] = None
+    translated_lines: Optional[list[str]] = None
+    translated_lang: str = ""
 
     @property
     def is_synced(self) -> bool:

@@ -103,12 +103,29 @@ LYRIC_COLOR_SWATCHES: list[str] = [
     "#111827",  # Charcoal Dark
 ]
 
+KARAOKE_COLOR_SWATCHES: list[str] = [
+    "#38BDF8",  # Sky Cyan
+    "#F472B6",  # Neon Pink
+    "#FDE047",  # Warm Gold
+    "#34D399",  # Mint Green
+    "#A78BFA",  # Soft Violet
+    "#FFFFFF",  # Pure White
+]
+
 
 def normalize_hex_color(value: str, fallback: str = "#38BDF8") -> str:
     cleaned = (value or "").strip()
     if _HEX_COLOR_RE.match(cleaned):
         return cleaned.upper()
     return fallback.upper()
+
+
+def normalize_optional_hex_color(value: str) -> str:
+    """Validate an optional #RRGGBB hex color, returning '' for empty/invalid (Auto)."""
+    cleaned = (value or "").strip()
+    if _HEX_COLOR_RE.match(cleaned):
+        return cleaned.upper()
+    return ""
 
 
 def normalize_font_family(value: str) -> str:
@@ -141,6 +158,7 @@ class ThemeConfig:
     lyric_text_color: str = "#FFFFFF"
     lyrics_only_transparent: bool = False
     karaoke_sweep: bool = True
+    karaoke_color: str = ""  # "" = match theme accent color
 
     def normalized(self) -> "ThemeConfig":
         preset_key = self.preset if self.preset in THEME_PRESETS else "midnight"
@@ -155,6 +173,7 @@ class ThemeConfig:
             lyric_text_color=normalize_hex_color(self.lyric_text_color, "#FFFFFF"),
             lyrics_only_transparent=bool(self.lyrics_only_transparent),
             karaoke_sweep=bool(self.karaoke_sweep),
+            karaoke_color=normalize_optional_hex_color(self.karaoke_color),
         )
 
     @property
@@ -190,6 +209,7 @@ class ThemeConfig:
             lyric_text_color=normalize_hex_color(str(data.get("lyric_text_color") or "#FFFFFF"), "#FFFFFF"),
             lyrics_only_transparent=bool(data.get("lyrics_only_transparent", False)),
             karaoke_sweep=bool(data.get("karaoke_sweep", True)),
+            karaoke_color=normalize_optional_hex_color(str(data.get("karaoke_color") or "")),
         ).normalized()
 
 

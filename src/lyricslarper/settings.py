@@ -11,6 +11,7 @@ from typing import Any, Optional, Sequence
 
 from . import DEFAULT_CAPTURE_SECONDS, DEFAULT_CLICKTHROUGH_HOTKEY, DEFAULT_HOTKEY
 from .history import get_app_data_dir
+from .translator import normalize_translation_target
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,7 @@ class AppSettings:
     vocal_fallback_enabled: bool = True
     vocal_model_size: str = "small"  # "tiny", "base", "small"
     romanization_mode: str = "dual"  # "off", "dual", "replace"
+    translation_target: str = "off"  # "off", "en", "es", "pt", "fr", "ja"
     normal_geometry: Optional[list[int]] = None  # [x, y, w, h]
     overlay_position: Optional[list[int]] = None  # [x, y]
 
@@ -196,6 +198,7 @@ class AppSettings:
         rom_mode = (self.romanization_mode or "dual").strip().lower()
         if rom_mode not in ("off", "dual", "replace"):
             rom_mode = "dual"
+        trans_target = normalize_translation_target(self.translation_target)
 
         try:
             dur = round(max(4.0, min(12.0, float(self.capture_duration))), 1)
@@ -236,6 +239,7 @@ class AppSettings:
             vocal_fallback_enabled=bool(self.vocal_fallback_enabled),
             vocal_model_size=model_size,
             romanization_mode=rom_mode,
+            translation_target=trans_target,
             normal_geometry=norm_geom,
             overlay_position=ov_pos,
         )
@@ -268,6 +272,7 @@ class AppSettings:
             vocal_fallback_enabled=bool(data.get("vocal_fallback_enabled", True)),
             vocal_model_size=str(data.get("vocal_model_size", "small")),
             romanization_mode=str(data.get("romanization_mode", "dual")),
+            translation_target=str(data.get("translation_target", "off")),
             normal_geometry=data.get("normal_geometry"),
             overlay_position=data.get("overlay_position"),
         ).normalized()

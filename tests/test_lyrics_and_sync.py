@@ -268,3 +268,26 @@ class TestKaraokeProgress:
         p_mid_solo = compute_line_karaoke_progress(lines, 1, 16.5)
         assert p_mid_solo > 0.5
         assert compute_line_karaoke_progress(lines, 1, 30.0) == pytest.approx(1.0)
+
+    def test_enhanced_lrc_word_level_parsing_and_progress(self) -> None:
+        from lyricslarper.lyrics import parse_lrc
+        from lyricslarper.ui.lyrics_widget import compute_line_karaoke_progress
+
+        lrc = (
+            "[00:10.00] <00:10.00>You <00:11.00>are <00:11.50>the <00:12.00>light\n"
+            "[00:15.00] Next line\n"
+        )
+        lines = parse_lrc(lrc)
+        assert len(lines) == 2
+        assert lines[0].text == "You are the light"
+        assert len(lines[0].words) == 4
+        assert lines[0].words[0].time_sec == pytest.approx(10.0)
+        assert lines[0].words[3].time_sec == pytest.approx(12.0)
+
+        # At t=11.0s, "You " (4 chars) finished out of 17 total chars (~23.5%),
+        # whereas naive line interpolation over 5s would only be 20%.
+        p_at_11 = compute_line_karaoke_progress(lines, 0, 11.0)
+        p_at_12 = compute_line_karaoke_progress(lines, 0, 12.0)
+        assert 0.20 < p_at_11 < 0.30
+        assert p_at_12 > 0.65
+        assert compute_line_karaoke_progress(lines, 0, 15.0) == pytest.approx(1.0)

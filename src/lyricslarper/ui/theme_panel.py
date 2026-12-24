@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from ..theme import (
     ACCENT_SWATCHES,
+    KARAOKE_COLOR_SWATCHES,
     LYRIC_COLOR_SWATCHES,
     THEME_PRESETS,
     ThemeConfig,
@@ -41,6 +42,7 @@ class _LyricsPreviewBanner(QWidget):
         self._font_family = ""
         self._text_color = "#FFFFFF"
         self._accent_color = "#38BDF8"
+        self._karaoke_color = ""
         self._font_px = 19
         self._karaoke_sweep = True
         self.setMinimumHeight(44)
@@ -52,10 +54,12 @@ class _LyricsPreviewBanner(QWidget):
         accent_color: str,
         font_px: int,
         karaoke_sweep: bool,
+        karaoke_color: str = "",
     ) -> None:
         self._font_family = font_family
         self._text_color = text_color
         self._accent_color = accent_color
+        self._karaoke_color = karaoke_color
         self._font_px = max(14, min(32, int(font_px)))
         self._karaoke_sweep = bool(karaoke_sweep)
         self.setFixedHeight(max(44, self._font_px + 26))
@@ -77,7 +81,9 @@ class _LyricsPreviewBanner(QWidget):
 
         inner = QRect(12, 4, max(20, self.width() - 24), max(20, self.height() - 8))
         if self._karaoke_sweep:
-            unsung, sung = compute_karaoke_colors(self._text_color, self._accent_color, False)
+            unsung, sung = compute_karaoke_colors(
+                self._text_color, self._accent_color, False, self._karaoke_color
+            )
             draw_karaoke_wrapped_text(painter, inner, self._text, font, 0.62, unsung, sung)
         else:
             r, g, b = hex_to_rgb(self._text_color)
@@ -132,6 +138,7 @@ class ThemePanel(QWidget):
         self._preset_buttons: dict[str, QPushButton] = {}
         self._swatch_buttons: dict[str, QPushButton] = {}
         self._lyric_color_buttons: dict[str, QPushButton] = {}
+        self._karaoke_color_buttons: dict[str, QPushButton] = {}
         self._fonts_populated: bool = False
         self._ui_scale: float = 1.0
 
@@ -334,6 +341,66 @@ class ThemePanel(QWidget):
         self._karaoke_sweep_cb.toggled.connect(self._on_karaoke_sweep_toggled)
         tc.addWidget(self._karaoke_sweep_cb)
 
+        self._karaoke_color_box = QWidget(typo_card)
+        kc_box_layout = QVBoxLayout(self._karaoke_color_box)
+        kc_box_layout.setContentsMargins(0, 0, 0, 0)
+        kc_box_layout.setSpacing(6)
+
+        kc_lbl = QLabel("Karaoke Highlight Color", self._karaoke_color_box)
+        kc_lbl.setObjectName("SettingSectionLabel")
+        kc_box_layout.addWidget(kc_lbl)
+
+        kc_row = QHBoxLayout()
+        kc_row.setContentsMargins(0, 0, 0, 0)
+        kc_row.setSpacing(6)
+
+        self._karaoke_auto_btn = QPushButton("Auto", self._karaoke_color_box)
+        self._karaoke_auto_btn.setObjectName("HistoryMiniBtn")
+        self._karaoke_auto_btn.setCheckable(True)
+        self._karaoke_auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._karaoke_auto_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._karaoke_auto_btn.setToolTip("Match the active theme accent color")
+        self._karaoke_auto_btn.clicked.connect(lambda: self._select_karaoke_color(""))
+        kc_row.addWidget(self._karaoke_auto_btn)
+
+        for hex_color in KARAOKE_COLOR_SWATCHES:
+            sw = QPushButton("", self._karaoke_color_box)
+            sw.setFixedSize(22, 22)
+            sw.setCheckable(True)
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            sw.setToolTip(hex_color)
+            checked_border = "#38BDF8" if hex_color.upper() == "#FFFFFF" else "#FFFFFF"
+            sw.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {hex_color};
+                    border: 2px solid rgba(255, 255, 255, 0.24);
+                    border-radius: 11px;
+                }}
+                QPushButton:hover {{
+                    border-color: {checked_border};
+                }}
+                QPushButton:checked {{
+                    border: 2px solid {checked_border};
+                }}
+                """
+            )
+            sw.clicked.connect(lambda _checked, c=hex_color: self._select_karaoke_color(c))
+            self._karaoke_color_buttons[hex_color.upper()] = sw
+            kc_row.addWidget(sw)
+
+        kc_row.addStretch(1)
+
+        self._custom_karaoke_color_btn = QPushButton("Custom", self._karaoke_color_box)
+        self._custom_karaoke_color_btn.setObjectName("HistoryMiniBtn")
+        self._custom_karaoke_color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._custom_karaoke_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._custom_karaoke_color_btn.clicked.connect(self._pick_custom_karaoke_color)
+        kc_row.addWidget(self._custom_karaoke_color_btn)
+        kc_box_layout.addLayout(kc_row)
+        tc.addWidget(self._karaoke_color_box)
+
         ff_lbl = QLabel("Font Family", typo_card)
         ff_lbl.setObjectName("SettingSectionLabel")
         tc.addWidget(ff_lbl)
@@ -499,6 +566,24 @@ class ThemePanel(QWidget):
                 }}
                 """
             )
+        for hex_color, sw in self._karaoke_color_buttons.items():
+            checked_border = "#38BDF8" if hex_color.upper() == "#FFFFFF" else "#FFFFFF"
+            sw.setFixedSize(sw_sz, sw_sz)
+            sw.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {hex_color};
+                    border: 2px solid rgba(255, 255, 255, 0.24);
+                    border-radius: {sw_rad}px;
+                }}
+                QPushButton:hover {{
+                    border-color: {checked_border};
+                }}
+                QPushButton:checked {{
+                    border: 2px solid {checked_border};
+                }}
+                """
+            )
         self._update_font_preview()
 
     def set_config(self, config: ThemeConfig) -> None:
@@ -528,6 +613,16 @@ class ThemePanel(QWidget):
         self._karaoke_sweep_cb.blockSignals(True)
         self._karaoke_sweep_cb.setChecked(self._config.karaoke_sweep)
         self._karaoke_sweep_cb.blockSignals(False)
+        self._karaoke_color_box.setVisible(self._config.karaoke_sweep)
+
+        active_k_hex = self._config.karaoke_color.upper()
+        self._karaoke_auto_btn.blockSignals(True)
+        self._karaoke_auto_btn.setChecked(not active_k_hex)
+        self._karaoke_auto_btn.blockSignals(False)
+        for hex_color, sw in self._karaoke_color_buttons.items():
+            sw.blockSignals(True)
+            sw.setChecked(hex_color == active_k_hex)
+            sw.blockSignals(False)
 
         self._opacity_slider.blockSignals(True)
         self._opacity_slider.setValue(self._config.background_opacity)
@@ -625,6 +720,7 @@ class ThemePanel(QWidget):
             accent_color=self._config.accent_color,
             font_px=preview_px,
             karaoke_sweep=self._config.karaoke_sweep,
+            karaoke_color=self._config.karaoke_color,
         )
 
     def _emit_updated(self) -> None:
@@ -672,6 +768,17 @@ class ThemePanel(QWidget):
     def _on_karaoke_sweep_toggled(self, checked: bool) -> None:
         self._config.karaoke_sweep = bool(checked)
         self._emit_updated()
+
+    def _select_karaoke_color(self, hex_color: str) -> None:
+        self._config.karaoke_color = hex_color.upper() if hex_color else ""
+        self._emit_updated()
+
+    def _pick_custom_karaoke_color(self) -> None:
+        initial = QColor(self._config.karaoke_color or self._config.accent_color)
+        chosen = QColorDialog.getColor(initial, self, "Choose Karaoke Highlight Color")
+        if chosen.isValid():
+            self._config.karaoke_color = chosen.name().upper()
+            self._emit_updated()
 
     def _on_opacity_changed(self, value: int) -> None:
         self._config.background_opacity = int(value)

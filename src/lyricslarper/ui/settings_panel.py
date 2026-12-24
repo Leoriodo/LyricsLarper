@@ -30,6 +30,7 @@ from ..media_sync import is_smtc_available
 from ..settings import AppSettings, GameOverlayProfile
 from ..shortcuts import install_shortcuts, is_startup_enabled, set_startup_enabled
 from ..theme import ThemeConfig
+from ..translator import TRANSLATION_TARGETS
 from ..updater import UpdateInfo, check_for_updates, download_and_apply_update
 from ..vocal_fallback import download_whisper_model, is_model_downloaded, is_whisper_available
 from .controls import (
@@ -288,6 +289,19 @@ class SettingsPanel(QWidget):
         self._rom_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._rom_combo.installEventFilter(self._no_wheel_filter)
         sc.addWidget(self._rom_combo)
+
+        trans_lbl = QLabel("Translate Foreign Lyrics", sync_card)
+        trans_lbl.setObjectName("SettingSectionLabel")
+        sc.addWidget(trans_lbl)
+
+        self._trans_combo = QComboBox(sync_card)
+        self._trans_combo.setObjectName("SettingsCombo")
+        for code, label in TRANSLATION_TARGETS:
+            self._trans_combo.addItem(label, code)
+        self._trans_combo.currentIndexChanged.connect(self._on_translation_changed)
+        self._trans_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._trans_combo.installEventFilter(self._no_wheel_filter)
+        sc.addWidget(self._trans_combo)
 
         layout.addWidget(sync_card)
 
@@ -722,6 +736,11 @@ class SettingsPanel(QWidget):
         self._rom_combo.setCurrentIndex(rom_idx if rom_idx >= 0 else 0)
         self._rom_combo.blockSignals(False)
 
+        self._trans_combo.blockSignals(True)
+        tr_idx = self._trans_combo.findData(self._settings.translation_target)
+        self._trans_combo.setCurrentIndex(tr_idx if tr_idx >= 0 else 0)
+        self._trans_combo.blockSignals(False)
+
         self._auto_game_overlay_cb.blockSignals(True)
         self._auto_game_overlay_cb.setChecked(self._settings.auto_game_overlay)
         self._auto_game_overlay_cb.blockSignals(False)
@@ -847,6 +866,11 @@ class SettingsPanel(QWidget):
     def _on_romanization_changed(self, _index: int) -> None:
         mode = str(self._rom_combo.currentData() or "dual")
         self._settings.romanization_mode = mode
+        self.settings_changed.emit(self._settings.normalized())
+
+    def _on_translation_changed(self, _index: int) -> None:
+        target = str(self._trans_combo.currentData() or "off")
+        self._settings.translation_target = target
         self.settings_changed.emit(self._settings.normalized())
 
     def _on_auto_game_overlay_toggled(self, checked: bool) -> None:
