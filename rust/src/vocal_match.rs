@@ -1,5 +1,7 @@
-//! Finds a song from transcribed vocals: builds lyric searches, ranks the
-//! songs they find and lines the transcript up with timed lyrics.
+/*!
+ * Finds a song from transcribed vocals. Builds lyric searches, ranks the songs they find and lines
+ * the transcript up with timed lyrics.
+ */
 
 use crate::lyrics::{clean_artist_name, clean_track_title};
 use crate::models::{round_to, LyricLine, TrackInfo};
@@ -9,7 +11,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// A match scoring below this is never shown.
+/** The score below which a match is never shown. */
 pub const MIN_SCORE: f64 = 0.56;
 
 #[derive(Debug, Clone)]
@@ -26,14 +28,14 @@ pub struct Segment {
     pub words: Vec<Word>,
 }
 
-/// Phrases Whisper invents on music without vocals.
+/** The phrases Whisper invents on music without vocals. */
 const HALLUCINATIONS: &[&str] = &[
     "thank you", "thank you for watching", "thanks for watching", "please subscribe", "subscribe",
     "like and subscribe", "subtitles by", "translated by", "amara org", "music", "instrumental",
     "applause", "you", "the end", "gracias", "gracias por ver", "suscribete", "musica",
 ];
 
-/// Common English and Spanish words that would inflate overlap between unrelated songs.
+/** Common English and Spanish words that would inflate the overlap between unrelated songs. */
 static STOPWORDS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     "a an and are as at be but by do for from have he her his i if im in is it its just me my no \
      not now of oh on or out so that the they this to up was we what when with yeah you your youre \
@@ -58,7 +60,10 @@ pub fn is_variant_title(title: &str) -> bool {
     VARIANT.is_match(title)
 }
 
-/// Remixes, covers and medleys share the original's words, so they start a little behind.
+/**
+ * Returns the head start that the original gets over remixes, covers and medleys, which share its
+ * words.
+ */
 pub fn variant_penalty(title: &str) -> f64 {
     if is_variant_title(title) { 0.12 } else { 0.0 }
 }
@@ -79,8 +84,10 @@ fn is_content(norm_word: &str, min_len: usize) -> bool {
     norm_word.len() >= min_len && !STOPWORDS.contains(norm_word)
 }
 
-/// Strict 0..1 similarity needing both ordered text and shared content words.
-/// Inputs must already be normalized.
+/**
+ * Returns a strict 0..1 similarity that needs both ordered text and shared content words. Inputs
+ * must already be normalized.
+ */
 fn phrase_score(query: &str, target: &str) -> f64 {
     if query.is_empty() || target.is_empty() {
         return 0.0;
@@ -97,7 +104,7 @@ fn phrase_score(query: &str, target: &str) -> f64 {
             if t.contains(w) {
                 return 1.0;
             }
-            // Accept near spellings such as "vivir" and "vivia".
+            // accepts near spellings such as "vivir" and "vivia"
             let best = t.iter().map(|x| similarity(w, x)).fold(0.0, f64::max);
             if best >= 0.78 { best * 0.85 } else { 0.0 }
         })
@@ -117,7 +124,7 @@ pub fn full_text(segments: &[Segment]) -> String {
     segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")
 }
 
-/// Best score of `probe` over runs of 1 to 3 lines, with the first line's index.
+/** Returns the best score of `probe` over runs of 1 to 3 lines, and the first line's index. */
 fn best_window(probe: &str, lines: &[String]) -> (f64, usize) {
     let mut best = (0.0, 0);
     for size in 1..=3 {
@@ -131,8 +138,10 @@ fn best_window(probe: &str, lines: &[String]) -> (f64, usize) {
     best
 }
 
-/// Match a transcript to timed lyrics.
-/// Returns the score and the song position at the start of the clip.
+/**
+ * Matches a transcript to timed lyrics. Returns the score and the song position at the start of
+ * the clip.
+ */
 pub fn align(segments: &[Segment], lyrics: &[LyricLine]) -> (f64, f64) {
     let (times, lines): (Vec<f64>, Vec<String>) = lyrics
         .iter()
@@ -170,7 +179,10 @@ pub fn score_plain(segments: &[Segment], plain: &str) -> f64 {
     best_window(&normalize_lyrics(&full_text(segments)), &lines).0
 }
 
-/// Up to four word searches, most reliable first. Words Whisper was unsure about are dropped.
+/**
+ * Returns up to four word searches, most reliable first. Drops words that Whisper was unsure
+ * about.
+ */
 pub fn search_queries(segments: &[Segment]) -> Vec<String> {
     fn add(queries: &mut Vec<String>, words: &[&str]) {
         let q = words.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -179,7 +191,7 @@ pub fn search_queries(segments: &[Segment]) -> Vec<String> {
             queries.push(q);
         }
     }
-    /// First item with the highest key, as Python's max() picks it.
+    /** Returns the first item with the highest key, as Python's max() does. */
     fn first_max<T>(items: &[T], key: impl Fn(&T) -> f64) -> Option<&T> {
         let mut best: Option<(&T, f64)> = None;
         for item in items {
@@ -239,14 +251,14 @@ pub fn search_queries(segments: &[Segment]) -> Vec<String> {
     queries
 }
 
-/// A song found by its words.
+/** Holds a song found by its words. */
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub track: TrackInfo,
     pub lyrics: String,
 }
 
-/// Read a word search response.
+/** Reads a word search response. */
 pub fn parse_word_search(payload: &Value) -> Vec<Hit> {
     let songs = payload["result"]["songs"].as_array();
     songs
@@ -270,8 +282,10 @@ pub fn parse_word_search(payload: &Value) -> Vec<Hit> {
         .collect()
 }
 
-/// Score hits by their words and merge copies of one song, best first. Songs that come up
-/// several times are usually the well-known original, so copies add a little.
+/**
+ * Scores hits by their words and merges copies of one song, best first. Copies add a little,
+ * because songs that come up several times are usually the well-known original.
+ */
 pub fn rank_hits(hits: Vec<Hit>, segments: &[Segment]) -> Vec<(f64, TrackInfo)> {
     let mut songs: Vec<((String, String), f64, u32, TrackInfo)> = Vec::new();
     for hit in hits {
@@ -296,7 +310,7 @@ pub fn rank_hits(hits: Vec<Hit>, segments: &[Segment]) -> Vec<(f64, TrackInfo)> 
             (score + 0.02 * (copies.min(4) - 1) as f64 - penalty, track)
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0)); // stable, so ties keep the search order
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0)); // a stable sort keeps the search order of ties
     ranked
 }
 

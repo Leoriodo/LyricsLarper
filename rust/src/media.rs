@@ -1,5 +1,6 @@
-//! Watches what Windows media players report (the same information as the volume flyout)
-//! and sends them play, pause, skip and seek commands.
+/*!
+ * Watches what Windows media players report, and sends them play, pause, skip and seek commands.
+ */
 
 use crate::media_sync::{live_position, seek_delta, MediaId};
 use crate::monotonic;
@@ -18,7 +19,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
-    /// Identifies the player, for example "Spotify.exe".
+    /** Identifies the player, for example "Spotify.exe". */
     pub app: String,
     pub media: MediaId,
     pub album: String,
@@ -26,9 +27,9 @@ pub struct Session {
     pub position: Option<f64>,
     pub duration: f64,
     pub can_seek: bool,
-    /// Monotonic time of this reading.
+    /** The monotonic time of this reading. */
     pub read_at: f64,
-    /// The one Windows shows in its own controls.
+    /** Set for the session that Windows shows in its own controls. */
     pub current: bool,
 }
 
@@ -38,7 +39,7 @@ impl Session {
         Some(if self.duration > 0.0 { p.min(self.duration) } else { p })
     }
 
-    /// "Spotify.exe" or "SpotifyAB.SpotifyMusic_x!Spotify" as "Spotify".
+    /** Shortens "Spotify.exe" or "SpotifyAB.SpotifyMusic_x!Spotify" to "Spotify". */
     pub fn app_name(&self) -> String {
         let name = self.app.rsplit(['!', '\\', '/']).next().unwrap_or("");
         let name = name.trim_end_matches(".exe").trim_end_matches(".EXE");
@@ -68,11 +69,11 @@ pub enum Command {
     Next(String),
     Previous(String),
     Seek(String, f64),
-    /// Windows says something changed, so look now.
+    /** Asks for a new reading because Windows reported a change. */
     Look,
 }
 
-/// Wait for Windows, but not forever: a player that hangs must not stop everything.
+/** Waits for Windows up to a time limit, so a player that hangs cannot stop everything. */
 fn finish<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> WinResult<T> {
     let end = Instant::now() + Duration::from_millis(1500);
     while op.Status()? == AsyncStatus::Started {
@@ -85,40 +86,31 @@ fn finish<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> WinResult<T> {
     op.GetResults()
 }
 
-/// Asks Windows to report changes at once. Regular looks still catch whatever it misses.
+/** Asks Windows to report changes at once. Regular readings catch whatever it misses. */
 struct Alerts {
     tx: mpsc::Sender<Command>,
-    /// Players are only reported on while their object is kept.
+    /**
+     * The players being watched. Windows stops reporting on a player once its object is dropped.
+     */
     players: HashMap<String, WinSession>,
 }
 
 impl Alerts {
-    fn watch_manager(&self, manager: &Manager) -> WinResult<()> {
+    fn look<S: RuntimeType + 'static, A: RuntimeType + 'static>(&self) -> TypedEventHandler<S, A> {
         let tx = self.tx.clone();
-        manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        TypedEventHandler::new(move |_, _| {
             let _ = tx.send(Command::Look);
             Ok(())
-        }))?;
-        Ok(())
+        })
     }
 
     fn watch(&mut self, app: &str, session: &WinSession) -> WinResult<()> {
         if self.players.contains_key(app) {
             return Ok(());
         }
-        let (a, b, c) = (self.tx.clone(), self.tx.clone(), self.tx.clone());
-        session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = a.send(Command::Look);
-            Ok(())
-        }))?;
-        session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = b.send(Command::Look);
-            Ok(())
-        }))?;
-        session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = c.send(Command::Look);
-            Ok(())
-        }))?;
+        session.MediaPropertiesChanged(&self.look())?;
+        session.PlaybackInfoChanged(&self.look())?;
+        session.TimelinePropertiesChanged(&self.look())?;
         self.players.insert(app.into(), session.clone());
         Ok(())
     }
@@ -144,7 +136,7 @@ impl Observer {
                     manager = Manager::RequestAsync().and_then(finish).ok();
                     alerts.players.clear();
                     if let Some(m) = &manager {
-                        let _ = alerts.watch_manager(m);
+                        let _ = m.SessionsChanged(&alerts.look());
                     }
                 }
                 let wait = Duration::from_millis(if manager.is_some() { 500 } else { 5000 });
@@ -154,28 +146,20 @@ impl Observer {
                         Err(_) => manager = None,
                     }
                 }
-                match rx.recv_timeout(wait) {
-                    Ok(Command::Look) => {
-                        // One change arrives as several reports. Take them together.
-                        std::thread::sleep(Duration::from_millis(40));
-                        let waiting: Vec<Command> = rx.try_iter().collect();
-                        for command in waiting {
-                            if let (Some(m), false) = (&manager, matches!(command, Command::Look)) {
-                                if let Err(e) = run(m, &command) {
-                                    crate::log!("media command failed: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Ok(command) => {
-                        if let Some(m) = &manager {
-                            if let Err(e) = run(m, &command) {
-                                crate::log!("media command failed: {e}");
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
+                let mut commands = match rx.recv_timeout(wait) {
+                    Ok(command) => vec![command],
+                    Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return,
+                };
+                if matches!(commands[0], Command::Look) {
+                    // one change arrives as several reports, which are taken together
+                    std::thread::sleep(Duration::from_millis(40));
+                    commands.extend(rx.try_iter());
+                }
+                for command in &commands {
+                    if let Some(Err(e)) = manager.as_ref().map(|m| run(m, command)) {
+                        crate::log!("media command failed: {e}");
+                    }
                 }
             }
         });
@@ -201,7 +185,7 @@ fn read(manager: &Manager, alerts: &mut Alerts) -> WinResult<Vec<Session>> {
     Ok(out)
 }
 
-/// The picture a player shows for its song, as image file bytes.
+/** Returns the picture a player shows for its song, as image file bytes. */
 pub fn picture(app: &str) -> WinResult<Vec<u8>> {
     let manager = finish(Manager::RequestAsync()?)?;
     for s in manager.GetSessions()? {
@@ -230,7 +214,7 @@ fn read_session(s: &WinSession) -> WinResult<Session> {
     let start = seconds(line.StartTime()?.duration);
     let duration = (seconds(line.EndTime()?.duration) - start).max(0.0);
     let updated = line.LastUpdatedTime()?.universal_time;
-    // Windows counts these ticks from the year 1601.
+    // Windows counts these ticks from the year 1601
     let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6 + 11_644_473_600.0;
     let age = (updated > 0).then(|| now - seconds(updated));
     let raw = seconds(line.Position()?.duration) - start;
@@ -269,7 +253,7 @@ fn run(manager: &Manager, command: &Command) -> WinResult<()> {
     Ok(())
 }
 
-/// Turns successive readings into events.
+/** Turns successive readings into events. */
 #[derive(Default)]
 struct Tracker {
     last: HashMap<String, Session>,
@@ -284,7 +268,7 @@ impl Tracker {
             let mut keep = s.clone();
             if let Some(old) = self.last.get(&s.app) {
                 if s.media.title.trim().is_empty() {
-                    // Players clear the title for a moment between songs.
+                    // players clear the title for a moment between songs
                     keep.media = old.media.clone();
                 } else if !old.media.title.is_empty() && !s.media.same_as(&old.media) {
                     events.push(MediaEvent::TrackChanged {
@@ -313,7 +297,7 @@ impl Tracker {
             }
             next.insert(s.app.clone(), keep);
         }
-        // Browsers drop out for a moment now and then, also between two songs.
+        // browsers drop out for a moment now and then, also between two songs
         let now = sessions.iter().map(|s| s.read_at).fold(self.now, f64::max);
         for (app, old) in self.last.drain() {
             if now - old.read_at < 15.0 {
@@ -357,7 +341,7 @@ mod tests {
         assert_eq!(t.update(vec![at("", false, 0.0, 2.0)]).len(), 1);
         let e = t.update(vec![at("Two", true, 0.0, 2.5)]);
         assert!(matches!(&e[1], MediaEvent::TrackChanged { prev, .. } if prev.title == "One"));
-        // Gone for a moment between two songs.
+        // the player is gone for a moment between two songs
         assert_eq!(t.update(vec![]).len(), 1);
         let e = t.update(vec![at("Three", true, 0.0, 4.0)]);
         assert!(matches!(&e[1], MediaEvent::TrackChanged { prev, .. } if prev.title == "Two"));

@@ -1,4 +1,4 @@
-//! Theme presets and appearance settings.
+/*! Defines the theme presets and the appearance settings. */
 
 use serde::{Deserialize, Serialize};
 

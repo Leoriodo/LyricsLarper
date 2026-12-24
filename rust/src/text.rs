@@ -1,5 +1,7 @@
-//! Text normalization and a port of Python's difflib similarity ratio, which the
-//! original app's match thresholds were tuned against.
+/*!
+ * Normalizes text and ports the similarity ratio of Python's difflib, which the original app's
+ * match thresholds were tuned against.
+ */
 
 use std::collections::HashMap;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
@@ -14,17 +16,21 @@ fn collapse(chars: impl Iterator<Item = char>) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Lowercase, no accents, no punctuation. Apostrophes vanish ("don't" -> "dont").
+/**
+ * Returns lowercase text without accents or punctuation. Apostrophes vanish ("don't" -> "dont").
+ */
 pub fn normalize_lyrics(text: &str) -> String {
     collapse(fold(text).filter(|c| *c != '\''))
 }
 
-/// As `normalize_lyrics`, but apostrophes split words, as media titles expect.
+/** Normalizes like `normalize_lyrics`, but splits words at apostrophes, as media titles expect. */
 pub fn normalize_media(text: &str) -> String {
     collapse(fold(text))
 }
 
-/// `difflib.SequenceMatcher(None, a, b).ratio()`, including its "popular character" rule.
+/**
+ * Returns `difflib.SequenceMatcher(None, a, b).ratio()`, including its "popular character" rule.
+ */
 pub fn similarity(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -110,7 +116,7 @@ mod tests {
 
     #[test]
     fn similarity_matches_difflib() {
-        // Example from the Python documentation.
+        // the example is from the Python documentation
         assert!((similarity("abcd", "bcde") - 0.75).abs() < 1e-9);
         assert_eq!(similarity("", ""), 1.0);
         assert_eq!(similarity("abc", "xyz"), 0.0);

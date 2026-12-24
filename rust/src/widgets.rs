@@ -1,4 +1,4 @@
-//! Fonts, icons and controls that give the app its look.
+/*! Provides the fonts, icons and controls that give the app its look. */
 
 use eframe::egui::{self, *};
 use eframe::epaint::RectShape;
@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 pub const TEXT: Color32 = Color32::from_rgb(244, 246, 250);
 
-/// White at a given strength.
+/** Returns white at a given strength. */
 pub fn white(alpha: f32) -> Color32 {
     Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// A colour at a given strength.
+/** Returns a colour at a given strength. */
 pub fn tint(c: Color32, alpha: f32) -> Color32 {
     c.gamma_multiply(alpha.clamp(0.0, 1.0))
 }
@@ -21,6 +21,7 @@ pub fn slate(alpha: f32) -> Color32 {
 }
 
 pub const RED: Color32 = Color32::from_rgb(239, 68, 68);
+pub const PINK: Color32 = Color32::from_rgb(252, 165, 165);
 
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -32,8 +33,10 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-/// Scripts the standard Windows font lacks, with the font that has them. These files are
-/// large, so each is loaded only when a song needs it.
+/**
+ * Names the scripts that the standard Windows font lacks. Their font files are large, so each is
+ * loaded only when a song needs it.
+ */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Script {
     Chinese,
@@ -73,7 +76,7 @@ impl Script {
                 out.push(s);
             }
         }
-        // Japanese text uses its own shapes for shared characters.
+        // Japanese text uses its own shapes for shared characters
         if han && !out.contains(&Script::Japanese) {
             out.push(Script::Chinese);
         }
@@ -168,11 +171,9 @@ pub enum Icon {
     History,
     Settings,
     More,
-    ChevronDown,
     Star,
     StarFilled,
     Back,
-    Search,
 }
 
 pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) {
@@ -181,7 +182,7 @@ pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) 
     let line = |points: &[(f32, f32)]| {
         let points: Vec<Pos2> = points.iter().map(|(x, y)| at(*x, *y)).collect();
         for q in &points {
-            p.circle_filled(*q, stroke.width * 0.5, color); // round ends
+            p.circle_filled(*q, stroke.width * 0.5, color); // rounds the ends
         }
         p.line(points, stroke);
     };
@@ -253,7 +254,7 @@ pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) 
             line(&[(0.5, 0.31), (0.5, 0.5), (0.64, 0.58)]);
         }
         Icon::Settings => {
-            // Three sliders, which stay readable at a small size.
+            // three sliders stay readable at a small size
             for (y, knob) in [(0.27, 0.64), (0.5, 0.36), (0.73, 0.58)] {
                 line(&[(0.18, y), (0.82, y)]);
                 p.circle_filled(at(knob, y), s * 0.10, color);
@@ -264,7 +265,6 @@ pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) 
                 p.circle_filled(at(x, 0.5), s * 0.075, color);
             }
         }
-        Icon::ChevronDown => line(&[(0.28, 0.40), (0.5, 0.62), (0.72, 0.40)]),
         Icon::Star | Icon::StarFilled => {
             let points: Vec<Pos2> = (0..10)
                 .map(|i| {
@@ -274,7 +274,7 @@ pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) 
                 })
                 .collect();
             if icon == Icon::StarFilled {
-                // A fan of triangles, because a star is not convex.
+                // a star is not convex, so it needs a fan of triangles
                 let mut mesh = Mesh::default();
                 mesh.colored_vertex(at(0.5, 0.52), color);
                 points.iter().for_each(|q| mesh.colored_vertex(*q, color));
@@ -283,17 +283,11 @@ pub fn draw_icon(p: &Painter, center: Pos2, s: f32, icon: Icon, color: Color32) 
             }
             p.add(Shape::closed_line(points, Stroke::new(stroke.width * 0.8, color)));
         }
-        Icon::Back => {
-            line(&[(0.58, 0.26), (0.34, 0.5), (0.58, 0.74)]);
-        }
-        Icon::Search => {
-            p.circle_stroke(at(0.44, 0.44), s * 0.22, stroke);
-            line(&[(0.61, 0.61), (0.78, 0.78)]);
-        }
+        Icon::Back => line(&[(0.58, 0.26), (0.34, 0.5), (0.58, 0.74)]),
     }
 }
 
-/// A round button with an icon. `on` lights it up in the accent colour.
+/** Draws a round button with an icon. `on` lights it up in the accent colour. */
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, tip: &str, on: Option<Color32>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let enabled = ui.is_enabled();
@@ -347,6 +341,10 @@ impl<'a> Pill<'a> {
         self.color = Color32::WHITE;
         self
     }
+    /** Applies the accent colour when `on` is set. */
+    pub fn lit(self, on: bool, accent: Color32) -> Self {
+        if on { self.accent(accent) } else { self }
+    }
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
@@ -384,7 +382,7 @@ impl<'a> Pill<'a> {
     }
 }
 
-/// A labelled on/off switch filling the row. Returns true when it changed.
+/** Draws a labelled on/off switch that fills the row. Returns true when it changed. */
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str, hint: &str, accent: Color32) -> bool {
     let width = ui.available_width();
     let text_width = width - 48.0;
@@ -421,7 +419,10 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str, hint: &str, accent: Color
     changed
 }
 
-/// A slider with its label on the left and value on the right. True while it changes.
+/**
+ * Draws a slider with its label on the left and its value on the right. Returns true while it
+ * changes.
+ */
 pub fn slider(
     ui: &mut Ui,
     value: &mut f64,
@@ -469,17 +470,62 @@ pub fn slider(
     changed
 }
 
-/// A soft rounded box around some content.
+/** Draws a soft rounded box around some content. */
 pub fn card<R>(ui: &mut Ui, radius: u8, fill: Color32, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     Frame::new().fill(fill).corner_radius(radius).inner_margin(pad).show(ui, add)
 }
 
-/// Text on one line, cut with "…" when too long.
+/** Draws a plain text button. Returns true when it is clicked. */
+pub fn button(ui: &mut Ui, text: &str) -> bool {
+    Pill::new(text).show(ui).clicked()
+}
+
+/** Draws a slider for a whole number. Returns true while it changes. */
+pub fn whole_slider(
+    ui: &mut Ui, value: &mut i64, range: std::ops::RangeInclusive<f64>, label: &str, unit: &str, accent: Color32,
+) -> bool {
+    let mut v = *value as f64;
+    let changed = slider(ui, &mut v, range, 1.0, label, |v| format!("{v:.0}{unit}"), accent);
+    *value = v as i64;
+    changed
+}
+
+/** Reserves a clickable swatch that acts as one choice of several. */
+pub fn swatch(ui: &mut Ui, size: Vec2, on: bool, name: &str) -> (Rect, bool) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
+    (rect, resp.on_hover_cursor(CursorIcon::PointingHand).clicked())
+}
+
+/** Draws a label in one font and colour. */
+pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
+    ui.label(RichText::new(text).font(font).color(color))
+}
+
+/** Draws a star that is filled in for a favorite. Returns true when it is clicked. */
+pub fn star_button(ui: &mut Ui, size: f32, on: bool, accent: Color32) -> bool {
+    let (icon, tip) = if on { (Icon::StarFilled, "Remove from favorites") } else { (Icon::Star, "Add to favorites") };
+    icon_button(ui, icon, size, tip, on.then_some(accent)).clicked()
+}
+
+/** Draws a search field with the app's margins. */
+pub fn search_field(ui: &mut Ui, query: &mut String, hint: &str, width: f32) -> Response {
+    ui.add(TextEdit::singleline(query).hint_text(hint).margin(vec2(12.0, 7.0)).desired_width(width))
+}
+
+/** Reserves one clickable row of a list. The caller draws its background. */
+pub fn list_row(ui: &mut Ui, height: f32, label: &str) -> (Rect, Response) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, height), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    (rect, resp)
+}
+
+/** Draws text on one line, cut with "…" when it is too long. */
 pub fn one_line(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
     ui.add(Label::new(RichText::new(text).font(font).color(color)).truncate())
 }
 
-/// The window background: the theme colours glowing out of two corners.
+/** Paints the window background, with the theme colours glowing out of two corners. */
 pub fn ambient_image(base: [f32; 3], a: [f32; 3], b: [f32; 3], opacity: f32) -> ColorImage {
     let (w, h) = (48usize, 60usize);
     let mut pixels = Vec::with_capacity(w * h);
@@ -503,20 +549,20 @@ pub fn ambient_image(base: [f32; 3], a: [f32; 3], b: [f32; 3], opacity: f32) -> 
     ColorImage::new([w, h], pixels)
 }
 
-/// Paint a picture inside a rounded rectangle.
+/** Paints a picture inside a rounded rectangle. */
 pub fn rounded_image(p: &Painter, rect: Rect, radius: f32, id: TextureId, color: Color32) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     p.add(RectShape::filled(rect, radius, color).with_texture(id, uv));
 }
 
-/// Two dark background colours and one bright accent taken from cover art.
+/** Picks two dark background colours and one bright accent from cover art. */
 pub fn palette(rgba: &[u8]) -> Option<([f32; 3], [f32; 3], Color32)> {
     let mut bins = vec![(0f32, [0f32; 3]); 512];
     for px in rgba.as_chunks::<4>().0.iter().step_by(7) {
         let c = [px[0] as f32, px[1] as f32, px[2] as f32];
         let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
         let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
-        // Colourful, mid-bright areas say more about a cover than black or white ones.
+        // colourful, mid-bright areas say more about a cover than black or white ones
         let weight = 0.05 + saturation * (max / 255.0);
         let i = (px[0] as usize >> 5) << 6 | (px[1] as usize >> 5) << 3 | px[2] as usize >> 5;
         bins[i].0 += weight;

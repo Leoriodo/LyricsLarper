@@ -1,4 +1,4 @@
-//! Application state and behaviour. Drawing is in `ui.rs`.
+/*! Holds the application state and its behaviour. The drawing code is in `ui.rs`. */
 
 use crate::hotkey::{HotkeyEvent, Hotkeys};
 use crate::identify::{self, Event, Job, Shared};
@@ -17,6 +17,7 @@ use crate::{monotonic, net};
 use eframe::egui::{self, *};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -40,13 +41,16 @@ pub const HOTKEYS: [(i32, &str); 6] = [
     (LATER, "Lyrics half a second ahead"),
 ];
 
+/** The run number of model downloads. Newer jobs do not replace them. */
+const MODEL_RUN: u64 = u64::MAX;
+
 pub enum Msg {
     Job(u64, Event),
-    /// Another program came to the front.
+    /** The file name of the program that came to the front. */
     Front(String),
     Media(MediaEvent),
     Hotkey(HotkeyEvent),
-    /// A tray menu item, by id.
+    /** The id of the clicked tray menu item. */
     Menu(String),
     ShowWindow,
     Toast(String),
@@ -54,7 +58,7 @@ pub enum Msg {
     Release(Result<String, String>),
 }
 
-/// Sends messages to the window from any thread and wakes it up.
+/** Sends messages to the window from any thread and wakes it up. */
 #[derive(Clone)]
 pub struct Mailbox {
     tx: Sender<Msg>,
@@ -65,6 +69,12 @@ impl Mailbox {
     pub fn send(&self, msg: Msg) {
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
+    }
+
+    /** Returns a callback that wraps its argument in a message and sends it. */
+    fn sender<T>(&self, wrap: impl Fn(T) -> Msg + Send + Sync + 'static) -> impl Fn(T) + Send + Sync + 'static {
+        let me = self.clone();
+        move |value| me.send(wrap(value))
     }
 }
 
@@ -78,17 +88,17 @@ pub enum Lyrics {
 pub struct Song {
     pub track: TrackInfo,
     pub lyrics: Lyrics,
-    /// Monotonic time that `track.match_offset` refers to.
+    /** The monotonic time that `track.match_offset` refers to. */
     pub started_at: f64,
     pub nudge: f64,
     pub art: Option<TextureHandle>,
-    /// The player this song's position is read from, when it came from a media player.
+    /** The player that the position is read from. None for a song without a player. */
     pub player: Option<String>,
-    /// The details the player gave, to notice when it moves on.
+    /** The details the player gave, used to notice when it moves on. */
     pub media: Option<MediaId>,
-    /// Song position minus player position. Not 0 for a song heard inside a longer video.
+    /** Song position minus player position. It is not 0 for a song heard inside a longer video. */
     pub intro: f64,
-    /// Recognized by listening, not named by the player.
+    /** Set when the song was recognized by listening instead of being named by the player. */
     pub heard: bool,
     pub ended: bool,
 }
@@ -113,9 +123,9 @@ pub enum View {
 
 #[derive(Default)]
 pub struct Picker {
-    /// Put the cursor in the search field on the next frame.
+    /** Puts the cursor in the search field on the next frame. */
     pub focus: bool,
-    /// Look for a different song instead of other lyrics for this one.
+    /** Searches for a different song instead of other lyrics for this one. */
     pub new_song: bool,
     pub query: String,
     pub run: u64,
@@ -130,7 +140,7 @@ pub struct Banner {
     pub until: f64,
 }
 
-/// What the background is drawn from. A change means a new picture.
+/** Describes the background. A change makes the app draw a new picture. */
 #[derive(Clone, PartialEq)]
 pub struct Backdrop {
     pub base: [f32; 3],
@@ -139,7 +149,7 @@ pub struct Backdrop {
     pub opacity: i64,
 }
 
-/// What to go back to when the game is left.
+/** Remembers the window state to restore after a game. */
 struct Before {
     overlay: bool,
     visible: bool,
@@ -151,7 +161,7 @@ pub struct Scroll {
     pub from: f32,
     pub to: f32,
     pub start: f64,
-    /// Automatic scrolling is off until this time, after the wheel was used.
+    /** The time until which automatic scrolling is off, after the wheel was used. */
     pub manual_until: f64,
 }
 
@@ -160,9 +170,9 @@ pub struct App {
     pub theme: ThemeConfig,
     pub history: History,
     nudges: Nudges,
-    /// The running job has named its song and is only fetching lyrics now.
+    /** Set once the running job has named its song and is only fetching lyrics. */
     job_found: bool,
-    /// The overlay hotkey was pressed while the app was in the tray.
+    /** Set when the overlay hotkey opened the overlay from the tray. */
     overlay_from_tray: bool,
     pub shared: Shared,
     mailbox: Mailbox,
@@ -174,7 +184,6 @@ pub struct App {
     details: Option<Job>,
     pub model_job: Option<Job>,
     run: u64,
-    pub listening_since: f64,
     pub level: f32,
     pub download: Option<(u64, u64)>,
     pub status: String,
@@ -184,10 +193,10 @@ pub struct App {
     observer: Observer,
     pub sessions: Vec<Session>,
     skips: SkipTracker,
-    /// What was playing when auto-spot last started by itself.
+    /** What was playing when auto-spot last started by itself. */
     auto_looked: Option<MediaId>,
     follow_candidate: Option<MediaId>,
-    /// Track the person dismissed by spotting something else, so following does not undo it.
+    /** The track that a new spot dismissed. Following the player does not bring it back. */
     follow_ignore: Option<MediaId>,
 
     pub view: View,
@@ -211,9 +220,9 @@ pub struct App {
     pub banner: Option<Banner>,
 
     watcher: Watcher,
-    /// File name of the program in front, other than this one.
+    /** The file name of the program in front, ignoring this one. */
     front: String,
-    /// The game whose overlay is open, by file name.
+    /** The file name of the game whose overlay is open. */
     pub game: Option<String>,
     before_game: Option<Before>,
     pub new_game: String,
@@ -292,25 +301,18 @@ impl App {
             i.on_wake(move || m.send(Msg::ShowWindow));
         }
 
-        let m = mailbox.clone();
-        let hotkeys = Hotkeys::start(move |e| m.send(Msg::Hotkey(e)));
-        let m = mailbox.clone();
-        let observer = Observer::start(move |e| m.send(Msg::Media(e)));
-
-        let m = mailbox.clone();
-        let watcher = Watcher::start(move |name| m.send(Msg::Front(name)));
+        let hotkeys = Hotkeys::start(mailbox.sender(Msg::Hotkey));
+        let observer = Observer::start(mailbox.sender(Msg::Media));
+        let watcher = Watcher::start(mailbox.sender(Msg::Front));
 
         let icons = [Arc::new(icon_rgba(false)), Arc::new(icon_rgba(true))];
         let tray_auto =
             CheckMenuItem::with_id("auto", "Auto-spot next song", true, settings.auto_spot, None);
         let tray = Self::make_tray(&mailbox, &icons[0], &tray_auto);
 
-        let window = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => Some(Window(h.hwnd.get())),
-                _ => None,
-            }
+        let window = match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(Window(h.hwnd.get())),
+            _ => None,
         };
         let place = settings.normal_geometry.map(|r| (clamp_to_screens(r, &win::screens()), 1));
 
@@ -333,7 +335,6 @@ impl App {
             details: None,
             model_job: None,
             run: 0,
-            listening_since: 0.0,
             level: 0.0,
             download: None,
             status: String::new(),
@@ -396,11 +397,8 @@ impl App {
     }
 
     fn make_tray(mailbox: &Mailbox, icon: &IconData, auto: &CheckMenuItem) -> Option<TrayIcon> {
-        let m = Mutex::new(mailbox.clone());
-        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-            m.lock().unwrap().send(Msg::Menu(e.id.0.clone()));
-        })));
-        let m = Mutex::new(mailbox.clone());
+        MenuEvent::set_event_handler(Some(Arc::new(mailbox.sender(|e: MenuEvent| Msg::Menu(e.id.0)))));
+        let m = mailbox.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             let show = matches!(
                 e,
@@ -411,7 +409,7 @@ impl App {
                 }
             );
             if show {
-                m.lock().unwrap().send(Msg::ShowWindow);
+                m.send(Msg::ShowWindow);
             }
         }));
         let menu = Menu::new();
@@ -442,9 +440,8 @@ impl App {
             .ok()
     }
 
-    // ---- saving ----
 
-    /// Save settings shortly, so dragging a slider does not write the file many times.
+    /** Saves the settings after a short delay, so dragging a slider writes the file once. */
     pub fn settings_changed(&mut self) {
         self.save_at.get_or_insert(monotonic() + 0.6);
     }
@@ -470,7 +467,7 @@ impl App {
         self.settings_changed();
     }
 
-    /// The highlight colour: from the cover when tinting is on, otherwise from the theme.
+    /** Returns the cover's accent while tinting is on. Otherwise returns the theme's accent. */
     pub fn highlight(&self) -> Color32 {
         match self.cover_colors {
             Some((_, _, c)) if self.theme.dynamic_cover_tint => c,
@@ -478,7 +475,6 @@ impl App {
         }
     }
 
-    // ---- status line ----
 
     pub fn say(&mut self, text: impl Into<String>) {
         self.status = text.into();
@@ -492,13 +488,12 @@ impl App {
         self.problem = true;
     }
 
-    fn attempt(&mut self, result: std::io::Result<()>) {
+    pub fn attempt(&mut self, result: std::io::Result<()>) {
         if let Err(e) = result {
             self.say_problem(format!("Could not save: {e}"));
         }
     }
 
-    // ---- identifying ----
 
     pub fn is_listening(&self) -> bool {
         !self.job_found && self.job.as_ref().is_some_and(Job::is_running)
@@ -506,25 +501,21 @@ impl App {
 
     fn emitter(&mut self) -> identify::Emit {
         self.run += 1;
-        let (run, mailbox) = (self.run, Mutex::new(self.mailbox.clone()));
-        Arc::new(move |e| mailbox.lock().unwrap().send(Msg::Job(run, e)))
+        let run = self.run;
+        Arc::new(self.mailbox.sender(move |e| Msg::Job(run, e)))
     }
 
     pub fn spot(&mut self) {
         if self.is_listening() {
             return;
         }
-        self.cancel_quietly();
-        if let Some(d) = self.details.take() {
-            d.cancel();
-        }
+        self.stop_jobs();
         self.skips.due = None;
         self.next_auto_spot = None;
         let player =
             player_to_ask(&self.sessions, self.skips.app.as_deref(), &self.settings).cloned();
         self.follow_ignore = self.playing_session().map(|s| s.media.clone());
         self.level = 0.0;
-        self.listening_since = monotonic();
         let emit = self.emitter();
         self.job_found = false;
         self.job = Some(Job::identify(&self.settings, player, self.shared.clone(), emit));
@@ -533,19 +524,16 @@ impl App {
     }
 
     pub fn cancel(&mut self) {
-        if let Some(j) = self.job.take() {
-            j.cancel();
-            self.run += 1; // anything it still sends is ignored
+        if self.job.is_some() {
+            self.cancel_quietly();
             self.say("Cancelled");
         }
-        self.level = 0.0;
-        self.download = None;
+        self.clear_progress();
         self.next_auto_spot = None;
     }
 
     pub fn download_model(&mut self) {
-        let (run, mailbox) = (u64::MAX, Mutex::new(self.mailbox.clone()));
-        let emit: identify::Emit = Arc::new(move |e| mailbox.lock().unwrap().send(Msg::Job(run, e)));
+        let emit = Arc::new(self.mailbox.sender(|e| Msg::Job(MODEL_RUN, e)));
         let size = self.settings.vocal_model_size.clone();
         self.model_job = Some(Job::download_model(size, self.shared.clone(), emit));
         self.say("Downloading the speech model...");
@@ -558,12 +546,9 @@ impl App {
         self.say("Demo song. Press Spot to try a real one");
     }
 
-    /// Put a song on screen. Its lyrics follow separately.
+    /** Puts a song on screen. Its lyrics follow separately. */
     fn show_song(&mut self, track: TrackInfo, started_at: f64, player: Option<&Session>) {
-        let same = self.song.as_ref().filter(|s| {
-            lyrics::song_key(&s.track.title, &s.track.artist)
-                == lyrics::song_key(&track.title, &track.artist)
-        });
+        let same = self.song.as_ref().filter(|s| s.track.key() == track.key());
         let art = same.and_then(|s| s.art.clone());
         if art.is_none() {
             self.cover_colors = None;
@@ -600,22 +585,18 @@ impl App {
         let track = song.track.clone();
         let app = song.player.clone().filter(|_| !song.heard);
         let session = self.sessions.iter().find(|s| app.as_ref() == Some(&s.app)).cloned();
-        if let Some(d) = self.details.take() {
-            d.cancel();
-        }
-        self.cancel_quietly(); // its lyrics would replace the chosen ones
+        self.stop_jobs();
         let emit = self.emitter();
         self.details = Some(Job::details(track, use_cache, session, self.shared.clone(), emit));
     }
 
-    /// Show the lyrics of a song from history. It starts paused at the beginning.
+    /** Shows the lyrics of a song from the history, paused at the beginning. */
     pub fn open_history(&mut self, index: usize) {
         let Some(track) = self.history.entries.get(index).map(HistoryEntry::to_track) else {
             return;
         };
-        let key = |t: &TrackInfo| lyrics::song_key(&t.title, &t.artist);
-        if self.song.as_ref().is_some_and(|s| key(&s.track) == key(&track)) {
-            // Already on screen, so keep its place.
+        if self.song.as_ref().is_some_and(|s| s.track.key() == track.key()) {
+            // the song is already on screen and keeps its place
             self.view = View::Lyrics;
             return;
         }
@@ -623,12 +604,7 @@ impl App {
         let session = self.sessions.iter().find(|s| s.media.matches(&track)).cloned();
         match session {
             Some(s) => self.show_from_player(&s, Some(track)),
-            None => {
-                self.show_song(track, monotonic(), None);
-                self.paused_at = Some(monotonic());
-                self.load_details(true);
-                self.say("Press play when the song starts");
-            }
+            None => self.show_known(track),
         }
     }
 
@@ -639,7 +615,31 @@ impl App {
         }
     }
 
-    // ---- playback clock ----
+    /** Stops both jobs, so late lyrics cannot replace the ones chosen since. */
+    fn stop_jobs(&mut self) {
+        self.cancel_quietly();
+        if let Some(d) = self.details.take() {
+            d.cancel();
+        }
+    }
+
+    fn clear_progress(&mut self) {
+        self.level = 0.0;
+        self.download = None;
+    }
+
+    /** Shows a song that nothing is playing, paused at its beginning. */
+    fn show_paused(&mut self, track: TrackInfo) {
+        self.show_song(track, monotonic(), None);
+        self.paused_at = Some(monotonic());
+    }
+
+    fn show_known(&mut self, track: TrackInfo) {
+        self.show_paused(track);
+        self.load_details(true);
+        self.say("Press play when the song starts");
+    }
+
 
     pub fn position(&self) -> f64 {
         let Some(s) = &self.song else { return 0.0 };
@@ -647,7 +647,7 @@ impl App {
         playback_time(s.track.match_offset, s.started_at, now, s.nudge)
     }
 
-    /// Position shown on the clock: never negative and never past the end.
+    /** Returns the position for the clock, kept between 0 and the end of the song. */
     pub fn shown_position(&self) -> f64 {
         let end = self.duration().unwrap_or(f64::MAX);
         self.position().clamp(0.0, end)
@@ -657,7 +657,7 @@ impl App {
         self.song.as_ref()?.track.duration_sec.filter(|d| *d > 0.0)
     }
 
-    /// The duration, or a guess from the last line when no source knows it.
+    /** Returns the duration. Without one, guesses it from the last line. */
     pub fn likely_duration(&self) -> Option<f64> {
         let guess = || Some(self.song.as_ref()?.synced()?.synced_lines.last()?.time_sec + 8.0);
         self.duration().or_else(guess)
@@ -677,7 +677,7 @@ impl App {
     }
 
     pub fn toggle_pause(&mut self) {
-        // Lyrics that follow a player pause together with it.
+        // lyrics that follow a player pause together with it
         if let Some(app) = self.song.as_ref().and_then(|s| s.player.clone()) {
             if self.sessions.iter().any(|s| s.app == app) {
                 self.observer.send(Command::PlayPause(app));
@@ -704,7 +704,7 @@ impl App {
         self.scroll.manual_until = 0.0;
     }
 
-    /// Move to a point in the song: in the player when possible, otherwise only the lyrics.
+    /** Moves the player to a point in the song. Moves only the lyrics if the player cannot seek. */
     pub fn jump_to(&mut self, target: f64) {
         let session = self.matching_session().filter(|s| s.can_seek).map(|s| s.app.clone());
         let Some(song) = &mut self.song else { return };
@@ -713,8 +713,7 @@ impl App {
             self.observer.send(Command::Seek(app, (target - song.nudge - song.intro).max(0.0)));
             return;
         }
-        // The same as lining the lyrics up by hand: a large jump moves the clock itself,
-        // a small one is a timing correction worth remembering for this song.
+        // a small correction is remembered for this song, and a large one only moves the clock
         let now = self.paused_at.unwrap_or_else(monotonic);
         let nudge = nudge_for_target(target, song.track.match_offset, song.started_at, now);
         if nudge.abs() <= 6.0 {
@@ -724,9 +723,8 @@ impl App {
         }
     }
 
-    // ---- media players ----
 
-    /// The player session showing the current song.
+    /** Returns the player session that shows the current song. */
     pub fn matching_session(&self) -> Option<&Session> {
         let song = self.song.as_ref()?;
         self.sessions.iter().find(|s| {
@@ -735,7 +733,7 @@ impl App {
         })
     }
 
-    /// Something is playing that could be shown without listening.
+    /** Returns the session whose song can be shown without listening. */
     pub fn playing_session(&self) -> Option<&Session> {
         let playing = || self.sessions.iter().filter(|s| s.playing);
         playing()
@@ -744,7 +742,7 @@ impl App {
             .filter(|s| track_from_media(&s.media, &s.album).is_some())
     }
 
-    /// Show lyrics for what a player reports, at the player's own position.
+    /** Shows lyrics for what a player reports, at the player's own position. */
     pub fn show_from_player(&mut self, session: &Session, known: Option<TrackInfo>) {
         let Some(track) = known.or_else(|| track_from_media(&session.media, &session.album)) else {
             return;
@@ -766,9 +764,9 @@ impl App {
         self.say(format!("From {}", session.app_name()));
     }
 
-    /// The running job found the song by asking the player.
+    /** Shows the song that the running job got from the player. */
     fn on_player_track(&mut self, ctx: &Context, track: TrackInfo, session: Session) {
-        // It may have moved since it was asked.
+        // the player may have moved on since it was asked
         let session = match self.sessions.iter().find(|s| s.app == session.app) {
             Some(now) if now.media.same_as(&session.media) => now.clone(),
             Some(_) => {
@@ -778,14 +776,15 @@ impl App {
             None => session,
         };
         self.job_found = true;
-        self.level = 0.0;
-        self.download = None;
+        self.clear_progress();
         self.put_from_player(&session, track.clone());
         self.announce(ctx, &track);
     }
 
-    /// Tie a song that was recognized by listening to the player it comes from, so pausing,
-    /// skipping and jumping keep working even when the player calls it something else.
+    /**
+     * Ties a song recognized by listening to its player. Pausing, skipping and jumping then work
+     * even if the player gives the song another name.
+     */
     fn bind_to_player(&mut self) {
         if !self.settings.auto_media_sync {
             return;
@@ -796,7 +795,7 @@ impl App {
         let mut playing = self.sessions.iter().filter(|s| s.playing && s.position.is_some());
         let named = playing.clone().find(|s| s.media.matches(&song.track));
         let session = named.or_else(|| {
-            // An album or a mix by this artist, when nothing else plays.
+            // covers an album or mix by this artist when nothing else plays
             let only = playing.next().filter(|_| playing.next().is_none());
             only.filter(|s| s.media.names_artist(&song.track))
         });
@@ -824,7 +823,7 @@ impl App {
                 let active = active(&self.song);
                 let action =
                     self.skips.on_playback(&app, &media, playing, active, &self.settings, now);
-                // A song that follows a player is paused by that player only.
+                // only its player pauses a song that follows a player
                 let followed = matches!(action, Action::SetPaused(_)) && active.app.is_some();
                 if !followed {
                     self.act(action);
@@ -855,8 +854,7 @@ impl App {
         }
     }
 
-    /// With auto-spot on, start with the music that is already playing. Only certain songs
-    /// count, so an ordinary video does not make the app listen.
+    /** Starts auto-spot with music that is already playing. Ordinary videos do not count. */
     fn look_by_itself(&mut self, now: f64) {
         if !self.settings.auto_spot || self.song.is_some() || self.job.is_some() {
             return;
@@ -872,7 +870,7 @@ impl App {
         }
     }
 
-    /// Keep a song that came from a player exactly at the player's position.
+    /** Keeps a song that came from a player exactly at the player's position. */
     fn sync_to_player(&mut self) {
         let Some(song) = &self.song else { return };
         let (Some(app), Some(media)) = (&song.player, &song.media) else { return };
@@ -893,7 +891,7 @@ impl App {
         }
     }
 
-    /// Switch to whatever is playing once its details have settled.
+    /** Switches to whatever is playing once its details have settled. */
     fn follow(&mut self) {
         let Some(session) = self.playing_session().cloned() else { return };
         let settled = self.follow_candidate.as_ref().is_some_and(|m| *m == session.media);
@@ -922,7 +920,6 @@ impl App {
         }
     }
 
-    // ---- games ----
 
     pub fn set_game_overlay(&mut self, ctx: &Context, on: bool) {
         self.settings.auto_game_overlay = on;
@@ -931,7 +928,7 @@ impl App {
         self.update_game(ctx);
     }
 
-    /// The profile of the game that is in front.
+    /** Returns the profile of the game in front. */
     fn game_profile(&mut self) -> Option<&mut GameProfile> {
         let game = self.game.as_ref()?;
         self.settings.game_profiles.iter_mut().find(|p| p.is_for(game))
@@ -960,14 +957,13 @@ impl App {
         self.update_game(ctx);
     }
 
-    /// Where the overlay goes for one of the offered places, on the main screen.
+    /** Returns the overlay's position on the main screen for one of the offered places. */
     pub fn overlay_spot(&self, ctx: &Context, spot: &str) -> [i32; 2] {
         let size = self.overlay_size() * ctx.pixels_per_point();
-        let screen = win::screens().first().copied().unwrap_or([0, 0, 1920, 1080]);
-        crate::games::spot_position(spot, screen, [size.x as i32, size.y as i32])
+        crate::games::spot_position(spot, win::main_screen(), [size.x as i32, size.y as i32])
     }
 
-    /// Open the overlay when a known game comes to the front, and put everything back after it.
+    /** Opens the overlay when a known game comes to the front, and restores the window after it. */
     pub fn update_game(&mut self, ctx: &Context) {
         let on = self.settings.auto_game_overlay;
         let front = self.front.clone();
@@ -1023,7 +1019,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// After a change to a profile, move the overlay if its game is in front now.
+    /** Moves the overlay after a profile change if its game is in front. */
     pub fn profile_changed(&mut self, ctx: &Context, index: usize) {
         self.settings_changed();
         let Some(p) = self.settings.game_profiles.get(index).cloned() else { return };
@@ -1032,10 +1028,9 @@ impl App {
         }
     }
 
-    // ---- results ----
 
     fn on_job(&mut self, ctx: &Context, run: u64, event: Event) {
-        if run != self.run && run != u64::MAX {
+        if run != self.run && run != MODEL_RUN {
             return;
         }
         match event {
@@ -1047,8 +1042,7 @@ impl App {
             }
             Event::Track(track, started) => {
                 self.job_found = true;
-                self.level = 0.0;
-                self.download = None;
+                self.clear_progress();
                 self.on_track(ctx, *track, started);
             }
             Event::Player(track, session) => self.on_player_track(ctx, *track, *session),
@@ -1068,28 +1062,24 @@ impl App {
                 }
             }
             Event::Failed(text, silent) => {
-                self.download = None;
-                self.level = 0.0;
+                self.clear_progress();
                 self.say_problem(text.clone());
-                if self.settings.auto_spot && run != u64::MAX {
-                    // Keep trying, less often while nothing plays.
+                if self.settings.auto_spot && run != MODEL_RUN {
+                    // waits longer while nothing plays
                     let wait = if silent { 30.0 } else { 20.0 };
                     self.next_auto_spot = Some(monotonic() + wait);
                 } else if !self.visible {
                     self.notify("No match", &text, false);
                 }
             }
-            Event::Done => {
-                self.download = None;
-                self.level = 0.0;
-            }
+            Event::Done => self.clear_progress(),
         }
     }
 
     fn on_track(&mut self, ctx: &Context, mut track: TrackInfo, started: f64) {
         let mut started = started;
         self.skips.reset();
-        // Matching by words only gives a rough position. A player knows the exact one.
+        // a player knows the exact position, and matching by words only gives a rough one
         if track.provider == "Vocal AI" {
             let session = self.sessions.iter().find(|s| s.media.matches(&track));
             if let Some((s, p)) = session.and_then(|s| Some((s, s.position?))) {
@@ -1106,7 +1096,7 @@ impl App {
         self.announce(ctx, &shown);
     }
 
-    /// Say which song was found when the window is out of sight.
+    /** Announces the found song when the window is out of sight. */
     fn announce(&mut self, ctx: &Context, track: &TrackInfo) {
         let hidden = !self.visible;
         let covered = self.window.is_some_and(Window::is_covered);
@@ -1137,7 +1127,7 @@ impl App {
             false => result.synced_lines.iter().map(|l| l.text.as_str()).collect(),
         };
         song.lyrics = Lyrics::Ready(result);
-        // Player titles can be any video, so only real songs go into the history.
+        // player titles can be any video, so only songs with lyrics go into the history
         let from_player = !song.heard;
         let track = song.track.clone();
         if from_player && found {
@@ -1169,20 +1159,13 @@ impl App {
                 ..TrackInfo::new(&c.title, &c.artist)
             };
             let _ = self.shared.cache.lock().unwrap().put(&track, &c.result);
-            self.show_song(track, monotonic(), None);
-            self.paused_at = Some(monotonic());
-            self.load_details(true);
-            self.say("Press play when the song starts");
-            return;
+            return self.show_known(track);
         };
         if c.duration_sec.is_some() && song.heard {
             song.track.duration_sec = c.duration_sec;
         }
         let track = song.track.clone();
-        if let Some(d) = self.details.take() {
-            d.cancel();
-        }
-        self.cancel_quietly(); // its lyrics would replace the chosen ones
+        self.stop_jobs();
         let result = self.shared.cache.lock().unwrap().put(&track, &c.result);
         self.attempt(result);
         self.on_lyrics(c.result, c.duration_sec);
@@ -1207,7 +1190,7 @@ impl App {
         let new_song = new_song || self.song.is_none();
         self.view = View::Picker;
         self.picker.new_song = new_song;
-        self.picker.run += 1; // answers to an older search no longer matter
+        self.picker.run += 1; // ignores answers to older searches
         self.picker.busy = false;
         self.picker.error.clear();
         self.picker.results.clear();
@@ -1219,13 +1202,12 @@ impl App {
         self.search_lyrics();
     }
 
-    // ---- copying and exporting ----
 
     pub fn copy_track(&mut self, ctx: &Context) {
         if let Some(s) = &self.song {
             let text = s.track.display_name();
             ctx.copy_text(text.clone());
-            // Copying through the window needs a frame, so the tray uses the clipboard directly.
+            // the window needs a frame to copy, and it draws none while hidden
             if !self.visible {
                 let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
             }
@@ -1245,7 +1227,7 @@ impl App {
         let Some(song) = &self.song else { return };
         let name = song.track.display_name();
         let (text, extension) = match (song.synced(), self.lyrics_text()) {
-            // A positive nudge means the lyrics had to come sooner.
+            // a positive nudge means the lyrics had to come sooner
             (Some(l), _) => (lyrics::to_lrc(&song.track, &l.synced_lines, -song.nudge), "lrc"),
             (None, Some(t)) => (t, "txt"),
             _ => return,
@@ -1269,7 +1251,7 @@ impl App {
         }
     }
 
-    /// Use an .lrc file dropped on the window for the current song.
+    /** Uses an .lrc file dropped on the window for the current song. */
     fn import_lrc(&mut self, text: &str, file_name: &str) {
         let lines = lyrics::parse_lrc(text);
         if lines.is_empty() {
@@ -1281,8 +1263,7 @@ impl App {
                 return self.say_problem("Spot a song first, then drop its lyrics here");
             };
             let track = TrackInfo { provider: "Search".into(), ..TrackInfo::new(&title, &artist) };
-            self.show_song(track, monotonic(), None);
-            self.paused_at = Some(monotonic());
+            self.show_paused(track);
         }
         let Some(song) = &self.song else { return };
         let track = song.track.clone();
@@ -1290,12 +1271,11 @@ impl App {
         self.attempt(saved);
         self.on_lyrics(result, None);
         if self.song.as_ref().is_some_and(|s| s.art.is_none()) {
-            self.load_details(true); // finds these lyrics again, and the cover
+            self.load_details(true); // finds these lyrics in the cache and fetches the cover
         }
         self.say("Using lyrics from your file");
     }
 
-    // ---- notifications ----
 
     fn notify(&mut self, title: &str, body: &str, song: bool) {
         if !self.settings.notifications {
@@ -1309,11 +1289,7 @@ impl App {
         }
         let buttons: &[(&str, &str)] =
             if song { &[("lyrics", "Open lyrics"), ("copy", "Copy"), ("link", "Open link")] } else { &[] };
-        let m = Mutex::new(self.mailbox.clone());
-        let shown = win::toast(title, body, buttons, move |choice| {
-            m.lock().unwrap().send(Msg::Toast(choice));
-        });
-        if let Err(e) = shown {
+        if let Err(e) = win::toast(title, body, buttons, self.mailbox.sender(Msg::Toast)) {
             crate::log!("notification failed: {e}");
             self.banner = Some(banner);
         }
@@ -1322,15 +1298,11 @@ impl App {
     pub fn open_link(&mut self) {
         if let Some(s) = &self.song {
             let url = &s.track.share_url;
-            if url.starts_with("https://") || url.starts_with("http://") {
-                win::open(url);
-            } else {
-                win::open(&lyrics::youtube_search_url(&s.track));
-            }
+            let known = url.starts_with("https://") || url.starts_with("http://");
+            win::open(&if known { url.clone() } else { lyrics::youtube_search_url(&s.track) });
         }
     }
 
-    // ---- window ----
 
     pub fn hide(&mut self, ctx: &Context) {
         self.visible = false;
@@ -1355,7 +1327,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Show the overlay without taking the keyboard away from a game.
+    /** Shows the overlay without taking the keyboard away from a game. */
     fn show_quietly(&mut self, ctx: &Context) {
         if self.visible && !self.window.is_some_and(Window::is_minimized) {
             return;
@@ -1416,7 +1388,7 @@ impl App {
             let [w, h] = pixels(self.overlay_size());
             let game = self.game_profile().map(|p| [p.overlay_x, p.overlay_y]);
             let [x, y] = game.or(self.settings.overlay_position).unwrap_or_else(|| {
-                let s = screens.first().copied().unwrap_or([0, 0, 1920, 1080]);
+                let s = win::main_screen();
                 [s[0] + (s[2] - w) / 2, s[1] + s[3] - h - s[3] / 16]
             });
             self.place = Some((clamp_to_screens([x, y, w, h], &screens), 2));
@@ -1426,7 +1398,7 @@ impl App {
             self.set_click_through(ctx, false);
             let normal = self.normal_rect.or(self.settings.normal_geometry).unwrap_or_else(|| {
                 let [w, h] = pixels(NORMAL_SIZE.into());
-                let s = screens.first().copied().unwrap_or([0, 0, 1920, 1080]);
+                let s = win::main_screen();
                 [s[0] + (s[2] - w) / 2, s[1] + (s[3] - h) / 2, w, h]
             });
             self.place = Some((clamp_to_screens(normal, &screens), 2));
@@ -1440,12 +1412,6 @@ impl App {
         }
         self.settings_changed();
         ctx.request_repaint();
-    }
-
-    pub fn resize_overlay(&mut self, ctx: &Context) {
-        let Some(r) = self.window.filter(|_| self.overlay).and_then(Window::rect) else { return };
-        let size = self.overlay_size() * ctx.pixels_per_point();
-        self.place = Some((clamp_to_screens([r[0], r[1], size.x as i32, size.y as i32], &win::screens()), 1));
     }
 
     pub fn set_click_through(&mut self, ctx: &Context, on: bool) {
@@ -1465,7 +1431,6 @@ impl App {
         });
     }
 
-    // ---- hotkeys ----
 
     pub fn hotkey_text(&self, id: i32) -> &str {
         match id {
@@ -1503,7 +1468,7 @@ impl App {
 
     pub fn record_hotkey(&mut self, id: Option<i32>) {
         self.recording_hotkey = id;
-        // The current combinations must reach the window while a new one is recorded.
+        // active hotkeys would not reach the window while a new one is recorded
         match id {
             Some(_) => self.hotkeys.set(vec![]),
             None => self.apply_hotkeys(),
@@ -1519,15 +1484,9 @@ impl App {
         match event {
             HotkeyEvent::Pressed(SPOT) if self.is_listening() => self.cancel(),
             HotkeyEvent::Pressed(SPOT) => self.spot(),
-            HotkeyEvent::Pressed(CLICK_THROUGH) => {
-                let on = !self.click_through;
-                self.set_click_through(ctx, on);
-            }
-            HotkeyEvent::Pressed(PAUSE) => {
-                if self.song.is_some() {
-                    self.toggle_pause();
-                }
-            }
+            HotkeyEvent::Pressed(CLICK_THROUGH) => self.set_click_through(ctx, !self.click_through),
+            HotkeyEvent::Pressed(PAUSE) if self.song.is_none() => {}
+            HotkeyEvent::Pressed(PAUSE) => self.toggle_pause(),
             HotkeyEvent::Pressed(id @ (EARLIER | LATER)) => {
                 self.nudge(if id == LATER { 0.5 } else { -0.5 });
                 if let Some(s) = &self.song {
@@ -1543,7 +1502,7 @@ impl App {
                     self.show(ctx);
                     self.overlay_from_tray = was_hidden;
                 } else if std::mem::take(&mut self.overlay_from_tray) {
-                    // It was only opened for a look, so go back to the tray.
+                    // returns to the tray, where the overlay was opened from
                     self.hide(ctx);
                 }
             }
@@ -1555,7 +1514,6 @@ impl App {
         }
     }
 
-    // ---- updates of the original app ----
 
     pub fn check_release(&mut self) {
         self.checking_release = true;
@@ -1565,7 +1523,6 @@ impl App {
         });
     }
 
-    // ---- once per frame ----
 
     fn on_message(&mut self, ctx: &Context, msg: Msg) {
         match msg {
@@ -1613,10 +1570,7 @@ impl App {
                     self.show(ctx);
                 }
                 "unlock" => self.set_click_through(ctx, false),
-                "auto" => {
-                    let on = !self.settings.auto_spot;
-                    self.set_auto_spot(on);
-                }
+                "auto" => self.set_auto_spot(!self.settings.auto_spot),
                 "copy" => self.copy_track(ctx),
                 "quit" => self.quit(ctx),
                 _ => {}
@@ -1632,7 +1586,7 @@ impl App {
         self.say(if on { "Auto-spot on: the next song is found by itself" } else { "Auto-spot off" });
     }
 
-    /// Notice the end of a song, and look for the next one when auto-spot is on.
+    /** Notices the end of a song and schedules the next spot when auto-spot is on. */
     fn check_song_end(&mut self) {
         if self.paused_at.is_some() || self.is_listening() {
             return;
@@ -1648,7 +1602,7 @@ impl App {
             return;
         }
         song.ended = true;
-        // The player says when the next song starts, except inside a mix.
+        // the player reports the next song, except inside a mix
         let follows = song.player.is_some()
             && !song.heard
             && (self.settings.auto_media_sync || self.settings.follow_player);
@@ -1723,7 +1677,7 @@ impl App {
             let tip: String = name.unwrap_or_else(|| "LyricsLarper".into()).chars().take(100).collect();
             let _ = t.set_tooltip(Some(tip));
         }
-        // Timed work continues while the window is hidden.
+        // keeps timed work going while the window is hidden
         let waiting = self.next_auto_spot.is_some()
             || self.skips.due.is_some()
             || self.save_at.is_some()
@@ -1740,7 +1694,7 @@ impl App {
                 let found = i.events.iter().find_map(|e| match e {
                     egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                         let key = physical_key.unwrap_or(*key);
-                        // Ctrl, Alt, Shift and Windows arrive as keys too, before the real one.
+                        // modifier keys arrive as key events before the real key
                         let held = ["Alt", "Control", "Ctrl", "Shift", "Super", "Meta"];
                         let only_held = held.iter().any(|h| key.name().starts_with(h));
                         (!only_held).then_some((key, *modifiers))
@@ -1807,7 +1761,7 @@ impl App {
     }
 }
 
-/// The song on screen as the skip tracker sees it.
+/** Describes the song on screen for the skip tracker. */
 fn active(song: &Option<Song>) -> Active<'_> {
     song.as_ref().map_or(Active::default(), |s| Active {
         track: Some(&s.track),
@@ -1816,7 +1770,7 @@ fn active(song: &Option<Song>) -> Active<'_> {
     })
 }
 
-/// Write a key press the way hotkeys are stored.
+/** Writes a key press the way hotkeys are stored. */
 fn combo_text(key: Key, m: Modifiers) -> Result<String, String> {
     let name = match key {
         Key::Space => "<space>".to_string(),
@@ -1865,7 +1819,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing && !self.quitting {
-            // Alt+F4 and the taskbar close button go to the tray too.
+            // Alt+F4 and the taskbar close button also go to the tray
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide(ctx);
         }

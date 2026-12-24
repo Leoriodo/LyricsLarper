@@ -1,4 +1,4 @@
-//! Windows integration: notifications, shortcuts, start with Windows, single instance.
+/*! Integrates with Windows: notifications, shortcuts, start with Windows, single instance. */
 
 use crate::{APP_NAME, APP_VERSION};
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use windows::UI::Notifications::*;
 const APP_ID: &str = "LyricsLarper.Rust";
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 
-/// Open a web page or folder with its default program.
+/** Opens a web page or folder with its default program. */
 pub fn open(target: &str) {
     unsafe {
         ShellExecuteW(
@@ -39,7 +39,7 @@ fn set_text(key: &HSTRING, name: &HSTRING, value: &str) -> windows::core::Result
     }
 }
 
-/// Give this process a name and icon in notifications and on the taskbar.
+/** Gives this process a name and icon in notifications and on the taskbar. */
 pub fn register_app(icon: &Path) {
     let key = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
     let _ = set_text(&key, &"DisplayName".into(), APP_NAME);
@@ -58,7 +58,7 @@ pub fn starts_with_windows() -> bool {
     }
 }
 
-pub fn set_start_with_windows(on: bool) -> Result<(), String> {
+pub fn set_autostart(on: bool) -> Result<(), String> {
     let name = HSTRING::from(APP_NAME);
     if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -81,7 +81,7 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
     }
 }
 
-/// Save a file into Downloads, never replacing another file.
+/** Saves a file into Downloads and never replaces another file. */
 pub fn save_to_downloads(name: &str, extension: &str, text: &str) -> Result<PathBuf, String> {
     let dir = known_folder(&FOLDERID_Downloads)?;
     let safe: String = name
@@ -105,7 +105,7 @@ pub fn save_to_downloads(name: &str, extension: &str, text: &str) -> Result<Path
     Err("too many files with this name".into())
 }
 
-/// Create a shortcut on the desktop or in the Start menu.
+/** Creates a shortcut on the desktop or in the Start menu. */
 pub fn create_shortcut(on_desktop: bool) -> Result<(), String> {
     let folder = known_folder(if on_desktop { &FOLDERID_Desktop } else { &FOLDERID_Programs })?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -125,7 +125,10 @@ pub fn create_shortcut(on_desktop: bool) -> Result<(), String> {
     make().map_err(|e| e.message())
 }
 
-/// True during a full-screen game, a presentation or Do Not Disturb, when Windows hides toasts.
+/**
+ * Returns true during a full-screen game, a presentation or Do Not Disturb, when Windows hides
+ * toasts.
+ */
 pub fn toasts_are_blocked() -> bool {
     let state = unsafe { SHQueryUserNotificationState() };
     let quiet = state.is_ok_and(|s| s != QUNS_ACCEPTS_NOTIFICATIONS);
@@ -146,11 +149,11 @@ fn escape(text: &str) -> String {
 }
 
 thread_local! {
-    // Clicks are only delivered while the notification object is alive.
+    // clicks are only delivered while the notification object is alive
     static TOAST: RefCell<Option<ToastNotification>> = const { RefCell::new(None) };
 }
 
-/// Show a silent notification. `clicked` gets the chosen button's name, or "show".
+/** Shows a silent notification. `clicked` gets the chosen button's name, or "show". */
 pub fn toast(
     title: &str,
     body: &str,
@@ -187,7 +190,7 @@ pub fn toast(
     Ok(())
 }
 
-/// Held while the app runs, so a second start wakes the first one instead.
+/** Marks the app as running, so a second start wakes this copy instead. */
 pub struct Instance {
     wake: HANDLE,
 }
@@ -195,7 +198,7 @@ pub struct Instance {
 unsafe impl Send for Instance {}
 
 impl Instance {
-    /// None when the app is already running. That copy is told to show itself.
+    /** Returns None when the app is already running, and tells that copy to show itself. */
     pub fn claim() -> Option<Self> {
         unsafe {
             let wake = CreateEventW(None, false, false, w!(r"Local\LyricsLarper.Rust.Wake")).ok()?;
@@ -218,7 +221,6 @@ impl Instance {
     }
 }
 
-// ---- window placement, in real pixels --------------------------------------
 
 use crate::store::Rect;
 use windows::core::BOOL;
@@ -275,7 +277,7 @@ impl Window {
         }
     }
 
-    /// Whether other windows hide most of this one.
+    /** Returns whether other windows hide most of this one. */
     pub fn is_covered(self) -> bool {
         let hwnd = self.handle();
         unsafe {
@@ -299,7 +301,7 @@ impl Window {
     }
 }
 
-/// Usable area of every connected screen, the main one first.
+/** Returns the usable area of every connected screen, the main one first. */
 pub fn screens() -> Vec<Rect> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
         let out = &mut *(out.0 as *mut Vec<(bool, Rect)>);
@@ -318,7 +320,12 @@ pub fn screens() -> Vec<Rect> {
     out.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Whether version text `a` is newer than `b`.
+/** Returns the usable area of the main screen, or a common size when Windows reports none. */
+pub fn main_screen() -> Rect {
+    screens().first().copied().unwrap_or([0, 0, 1920, 1080])
+}
+
+/** Returns whether version text `a` is newer than `b`. */
 pub fn is_newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| -> Vec<u32> {
         v.split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>())
@@ -328,7 +335,7 @@ pub fn is_newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
-/// A plain message box, for problems before the window exists.
+/** Shows a plain message box, for problems before the window exists. */
 pub fn message(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
     unsafe {

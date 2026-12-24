@@ -1,4 +1,4 @@
-//! HTTP: song recognition, lyrics lookup, cover art and search by words.
+/*! Talks to the web services for recognition, lyrics, cover art and search by words. */
 
 use crate::fingerprint;
 use crate::lyrics::*;
@@ -14,7 +14,7 @@ use std::hash::BuildHasher;
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::Agent;
+use ureq::{Agent, Body};
 
 const USER_AGENT: &str = concat!("LyricsLarper-Rust/", env!("CARGO_PKG_VERSION"));
 const NETEASE_HEADERS: [(&str, &str); 1] = [("Referer", "https://music.163.com/")];
@@ -35,38 +35,33 @@ pub static AGENT: LazyLock<Agent> = LazyLock::new(|| {
 
 pub static PACING: LazyLock<Mutex<Pacing>> = LazyLock::new(Mutex::default);
 
-fn get(url: &str, seconds: f64, headers: &[(&str, &str)]) -> Result<Value, String> {
-    let mut req = AGENT
-        .get(url)
-        .config()
-        .timeout_global(Some(Duration::from_secs_f64(seconds)))
-        .build();
+fn fetch(url: &str, seconds: f64, headers: &[(&str, &str)]) -> Result<Body, String> {
+    let mut req =
+        AGENT.get(url).config().timeout_global(Some(Duration::from_secs_f64(seconds))).build();
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let mut resp = req.call().map_err(|e| e.to_string())?;
-    let status = resp.status().as_u16();
-    if status != 200 {
-        return Err(format!("status {status}"));
+    let resp = req.call().map_err(|e| e.to_string())?;
+    match resp.status().as_u16() {
+        200 => Ok(resp.into_body()),
+        status => Err(format!("status {status}")),
     }
-    resp.body_mut().read_json().map_err(|e| e.to_string())
+}
+
+fn get(url: &str, seconds: f64, headers: &[(&str, &str)]) -> Result<Value, String> {
+    fetch(url, seconds, headers)?.read_json().map_err(|e| e.to_string())
+}
+
+fn netease_get(path: &str, seconds: f64) -> Result<Value, String> {
+    get(&format!("https://music.163.com/api/{path}"), seconds, &NETEASE_HEADERS)
 }
 
 pub fn get_bytes(url: &str, seconds: f64) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("not a web address".into());
     }
-    let mut resp = AGENT
-        .get(url)
-        .config()
-        .timeout_global(Some(Duration::from_secs_f64(seconds)))
-        .build()
-        .call()
-        .map_err(|e| e.to_string())?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!("status {}", resp.status()));
-    }
-    resp.body_mut().with_config().limit(12_000_000).read_to_vec().map_err(|e| e.to_string())
+    let mut body = fetch(url, seconds, &[])?;
+    body.with_config().limit(12_000_000).read_to_vec().map_err(|e| e.to_string())
 }
 
 fn random_u64(salt: u64) -> u64 {
@@ -91,7 +86,7 @@ pub enum ShazamError {
     Failed(String),
 }
 
-/// Ask Shazam about mono 16 kHz audio. `Ok(None)` means it does not know the song.
+/** Asks Shazam about mono 16 kHz audio. `Ok(None)` means it does not know the song. */
 pub fn shazam(pcm: &[i16], seconds: f64) -> Result<Option<(TrackInfo, f64)>, ShazamError> {
     if PACING.lock().unwrap().cooldown_remaining(crate::monotonic()) > 0.0 {
         return Err(ShazamError::RateLimited);
@@ -139,7 +134,7 @@ pub fn shazam(pcm: &[i16], seconds: f64) -> Result<Option<(TrackInfo, f64)>, Sha
         resp.body_mut().read_json().map_err(failed)?
     };
     let track = shazam::parse_response(&resp).filter(|t| {
-        let skewed = shazam::is_skewed_false_match(&resp, &t.title);
+        let skewed = shazam::is_false_match(&resp, &t.title);
         if skewed {
             crate::log!("ignored a distorted match: {}", t.display_name());
         }
@@ -152,7 +147,6 @@ pub fn shazam(pcm: &[i16], seconds: f64) -> Result<Option<(TrackInfo, f64)>, Sha
     Ok(track.map(|t| (t, shazam::skew(&resp))))
 }
 
-// ---- lyrics ---------------------------------------------------------------
 
 const LRCLIB: &str = "https://lrclib.net/api";
 
@@ -181,7 +175,7 @@ fn lrclib_get(title: &str, artist: &str, album: &str, duration: Option<f64>) -> 
 
 pub fn lrclib_search(pairs: &[(&str, &str)]) -> Result<Vec<Value>, String> {
     let url = format!("{LRCLIB}/search?{}", query(pairs));
-    // LRCLIB is sometimes briefly overloaded, so try a second time.
+    // LRCLIB is sometimes briefly overloaded, so a second try often works
     let resp = get(&url, 9.0, &[]).or_else(|e| {
         if e.contains("404") {
             return Err(e);
@@ -192,7 +186,7 @@ pub fn lrclib_search(pairs: &[(&str, &str)]) -> Result<Vec<Value>, String> {
     Ok(resp.as_array().cloned().unwrap_or_default())
 }
 
-/// Search hits that are really this song, not another song by the artist.
+/** Keeps the search hits that are this song, and drops other songs by the artist. */
 fn relevant(items: Vec<Value>, title: &str, artist: &str) -> Vec<Value> {
     let want = normalize_media(&clean_track_title(title));
     let who = normalize_media(&clean_artist_name(artist));
@@ -213,13 +207,12 @@ fn relevant(items: Vec<Value>, title: &str, artist: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Second source, used when LRCLIB has no timed lyrics.
+/** Asks NetEase, the second source, when LRCLIB has no timed lyrics. */
 fn netease(track: &TrackInfo) -> Option<LyricsResult> {
     let title = clean_track_title(&track.title);
     let artist = clean_artist_name(&track.artist);
     let q = url_encode(&format!("{title} {artist}"), false);
-    let url = format!("https://music.163.com/api/search/get?type=1&limit=8&s={q}");
-    let resp = get(&url, 6.0, &NETEASE_HEADERS).ok()?;
+    let resp = netease_get(&format!("search/get?type=1&limit=8&s={q}"), 6.0).ok()?;
     let (want, who) = (normalize_media(&title), normalize_media(&artist));
     let song = resp["result"]["songs"].as_array()?.iter().find(|s| {
         let name = normalize_media(&clean_track_title(s["name"].as_str().unwrap_or("")));
@@ -234,10 +227,9 @@ fn netease(track: &TrackInfo) -> Option<LyricsResult> {
         };
         by && same_length && (name == want || similarity(&name, &want) >= 0.85)
     })?;
-    let url = format!("https://music.163.com/api/song/lyric?lv=1&kv=1&tv=-1&id={}", song["id"]);
-    let resp = get(&url, 6.0, &NETEASE_HEADERS).ok()?;
+    let resp = netease_get(&format!("song/lyric?lv=1&kv=1&tv=-1&id={}", song["id"]), 6.0).ok()?;
     let mut lines = parse_lrc(resp["lrc"]["lyric"].as_str()?);
-    // Credits such as "Lyrics by: X" sit at the start as if they were sung.
+    // credits such as "Lyrics by: X" sit at the start as if they were sung
     lines.retain(|l| {
         let head = l.text.split([':', '：']).next().unwrap_or("").trim();
         let credit = l.text.contains([':', '：'])
@@ -267,7 +259,7 @@ fn lyrics_ovh(track: &TrackInfo) -> Option<LyricsResult> {
     })
 }
 
-/// Lyrics from LRCLIB, with what it knows about the song.
+/** Holds lyrics from LRCLIB and what it knows about the song. */
 #[derive(Debug, Clone, Default)]
 pub struct Found {
     pub lyrics: LyricsResult,
@@ -284,14 +276,16 @@ impl Found {
         }
     }
 
-    /// Nothing better will come.
+    /** Returns whether these lyrics end the search. */
     fn settles(&self) -> bool {
         self.lyrics.is_synced() || self.lyrics.instrumental
     }
 }
 
-/// The names to ask LRCLIB for, best first. Spanish duets are "A y B" in one catalogue and
-/// "A & B" in another.
+/**
+ * Returns the names to ask LRCLIB for, best first. Spanish duets are "A y B" in one catalogue and
+ * "A & B" in another.
+ */
 fn lookups(title: &str, artist: &str, album: &str) -> (Vec<[String; 3]>, Vec<[String; 2]>) {
     static AND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+y\s+").unwrap());
     let (title, artist) = (title.trim(), artist.trim());
@@ -314,7 +308,7 @@ fn lookups(title: &str, artist: &str, album: &str) -> (Vec<[String; 3]>, Vec<[St
     (exact, search)
 }
 
-/// Look a song up in LRCLIB, asking in two ways at once. `Ok` without lyrics means it has none.
+/** Looks a song up in LRCLIB in two ways at once. `Ok` without lyrics means it has none. */
 pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, String> {
     let (exact, mut searches) = lookups(&track.title, &track.artist, &track.album);
     let (title, artist, want) = (track.title.clone(), track.artist.clone(), track.duration_sec);
@@ -324,17 +318,19 @@ pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, 
     };
     let mut plain: Option<Found> = None;
     let mut unreachable = None;
-    let mut keep = |found: Found| -> Option<Found> {
-        if found.settles() {
-            return Some(found);
-        }
-        if found.lyrics.has_lyrics() && plain.is_none() {
-            plain = Some(found);
+    let mut settled = |answer: Result<Option<Found>, String>| -> Option<Found> {
+        match answer {
+            Ok(Some(found)) if found.settles() => return Some(found),
+            Ok(Some(found)) if found.lyrics.has_lyrics() => {
+                plain.get_or_insert(found);
+            }
+            Ok(_) => {}
+            Err(e) => unreachable = Some(e),
         }
         None
     };
 
-    // Each question can take a second, so the first two kinds are asked together.
+    // each question can take a second, so the first two kinds are asked together
     let (tx, rx) = mpsc::channel();
     let done = tx.clone();
     std::thread::spawn(move || {
@@ -353,7 +349,7 @@ pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, 
         let search = search.clone();
         std::thread::spawn(move || {
             let found = search(&[("track_name", &t), ("artist_name", &a)]);
-            // The best of several versions is only sure when its length fits.
+            // a version whose length does not fit waits for a better answer
             if let Ok(Some(f)) = &found {
                 let fits = matches!((want, f.duration), (Some(a), Some(b)) if (a - b).abs() <= 3.0);
                 if !fits {
@@ -370,13 +366,12 @@ pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, 
             return Ok(Found::default());
         }
         match rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(Ok(Some(found))) => {
-                if let Some(done) = keep(found) {
-                    return Ok(done);
+            Ok(answer) => {
+                if let Some(found) = settled(answer) {
+                    return Ok(found);
                 }
             }
-            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(Err(e)) => unreachable = Some(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -390,14 +385,8 @@ pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, 
         if cancelled() {
             return Ok(Found::default());
         }
-        match search(pairs) {
-            Ok(Some(found)) => {
-                if let Some(done) = keep(found) {
-                    return Ok(done);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => unreachable = Some(e),
+        if let Some(found) = settled(search(pairs)) {
+            return Ok(found);
         }
     }
     match (plain, unreachable) {
@@ -407,17 +396,17 @@ pub fn lrclib(track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Result<Found, 
     }
 }
 
-/// Find lyrics, preferring timed ones. Fills in the song's duration when a source knows it.
-/// Also gives the length of the recording the lyrics were timed to.
-/// `Err` means the lyrics services could not be reached.
+/**
+ * Finds lyrics, preferring timed ones, and fills in the song's duration. Also returns the length
+ * of the recording they were timed to. `Err` means no lyrics service could be reached.
+ */
 pub fn fetch_lyrics(
     track: &mut TrackInfo,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(LyricsResult, Option<f64>), String> {
-    let found = lrclib(track, cancelled);
     let mut plain = None;
     let (mut unreachable, mut length) = (None, None);
-    match found {
+    match lrclib(track, cancelled) {
         Ok(found) => {
             length = found.duration;
             track.duration_sec = track.duration_sec.or(found.duration);
@@ -434,37 +423,26 @@ pub fn fetch_lyrics(
     if cancelled() {
         return Ok(Default::default());
     }
-    if let Some(found) = netease(track) {
-        return Ok((found, length));
-    }
-    if let Some(found) = plain {
-        return Ok((found, length));
-    }
-    if !track.embedded_lyrics.trim().is_empty() {
-        let shown = LyricsResult {
+    let embedded = || {
+        (!track.embedded_lyrics.trim().is_empty()).then(|| LyricsResult {
             plain_lyrics: track.embedded_lyrics.clone(),
             source: "shazam".into(),
             ..Default::default()
-        };
-        return Ok((shown, length));
-    }
-    if let Some(found) = lyrics_ovh(track) {
-        return Ok((found, length));
-    }
-    match unreachable {
-        Some(e) => Err(e),
-        None => Ok(Default::default()),
+        })
+    };
+    match netease(track).or(plain).or_else(embedded).or_else(|| lyrics_ovh(track)) {
+        Some(found) => Ok((found, length)),
+        None => unreachable.map_or(Ok(Default::default()), Err),
     }
 }
 
-/// Lyrics versions for the "pick other lyrics" list.
+/** Returns the versions for the "Choose other lyrics" list. */
 pub fn search_candidates(text: &str) -> Result<Vec<LyricsCandidate>, String> {
     Ok(candidates_from_search(&lrclib_search(&[("q", text.trim())])?, text, 30))
 }
 
-// ---- cover art ------------------------------------------------------------
 
-/// Artwork address and duration from the iTunes catalogue.
+/** Returns the artwork address and the duration from the iTunes catalogue. */
 pub fn itunes_lookup(track: &TrackInfo) -> Option<(String, Option<f64>)> {
     let (title, artist) = (clean_track_title(&track.title), clean_artist_name(&track.artist));
     let term = url_encode(format!("{artist} {title}").trim(), true);
@@ -481,37 +459,32 @@ pub fn itunes_lookup(track: &TrackInfo) -> Option<(String, Option<f64>)> {
     Some((art, hit["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0)))
 }
 
-// ---- search by words ------------------------------------------------------
 
-/// Songs whose lyrics contain these words.
+/** Finds songs whose lyrics contain these words. */
 pub fn search_by_words(words: &str) -> Vec<Hit> {
-    let url = format!(
-        "https://music.163.com/api/search/get?type=1006&limit=10&s={}",
-        url_encode(words, false)
-    );
-    match get(&url, 7.0, &NETEASE_HEADERS) {
+    hits(words, 1006, 7.0)
+}
+
+/** Finds songs with this title, most popular first. */
+pub fn search_by_title(title: &str) -> Vec<Hit> {
+    hits(title, 1, 6.0)
+}
+
+fn hits(text: &str, kind: u32, seconds: f64) -> Vec<Hit> {
+    let path = format!("search/get?type={kind}&limit=10&s={}", url_encode(text, false));
+    match netease_get(&path, seconds) {
         Ok(v) => vocal_match::parse_word_search(&v),
         Err(e) => {
-            crate::log!("word search failed: {e}");
+            crate::log!("search failed: {e}");
             Vec::new()
         }
     }
 }
 
-/// Songs with this title, most popular first.
-pub fn search_by_title(title: &str) -> Vec<Hit> {
-    let url = format!(
-        "https://music.163.com/api/search/get?type=1&limit=10&s={}",
-        url_encode(title, false)
-    );
-    get(&url, 6.0, &NETEASE_HEADERS).map(|v| vocal_match::parse_word_search(&v)).unwrap_or_default()
-}
-
-// ---- releases of the original app ----------------------------------------
 
 pub const RELEASES_URL: &str = "https://github.com/Leoriodo/LyricsLarper/releases";
 
-/// Version of the original app's newest release.
+/** Returns the version of the original app's newest release. */
 pub fn latest_original_release() -> Result<String, String> {
     let url = "https://api.github.com/repos/Leoriodo/LyricsLarper/releases/latest";
     let v = get(url, 8.0, &[("Accept", "application/vnd.github+json")])?;
@@ -535,7 +508,7 @@ mod tests {
     }
 }
 
-/// Live checks against the real services: `cargo test -- --ignored`.
+/** Checks the real services. Run with `cargo test -- --ignored`. */
 #[cfg(test)]
 mod live {
     use super::*;

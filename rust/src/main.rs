@@ -44,7 +44,7 @@ fn main() {
     } else {
         match win::Instance::claim() {
             Some(i) => Some(i),
-            None => return, // the copy already running shows itself
+            None => return, // the running copy shows its own window
         }
     };
     log!("{} starting", win::about());
