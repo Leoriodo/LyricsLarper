@@ -249,3 +249,22 @@ class TestLrclibTeaserRejection:
 
         best_with_dur = _pick_best_lrclib_candidate(candidates, duration_sec=197.0)
         assert best_with_dur is not None and best_with_dur["id"] == 3
+
+
+class TestKaraokeProgress:
+    def test_line_progress_interpolation_and_gap_cap(self) -> None:
+        from lyricslarper.ui.lyrics_widget import compute_line_karaoke_progress
+
+        lines = [
+            LyricLine(10.0, "Short line"),
+            LyricLine(14.0, "Before huge solo"),
+            LyricLine(44.0, "After solo"),
+        ]
+        assert compute_line_karaoke_progress(lines, -1, 5.0) == 0.0
+        assert compute_line_karaoke_progress(lines, 0, 10.0) == pytest.approx(0.0)
+        assert compute_line_karaoke_progress(lines, 0, 12.0) == pytest.approx(0.5)
+        assert compute_line_karaoke_progress(lines, 0, 14.0) == pytest.approx(1.0)
+        # 30s gap should cap natural vocal sweep instead of crawling over 30s
+        p_mid_solo = compute_line_karaoke_progress(lines, 1, 16.5)
+        assert p_mid_solo > 0.5
+        assert compute_line_karaoke_progress(lines, 1, 30.0) == pytest.approx(1.0)

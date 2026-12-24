@@ -9,13 +9,25 @@ from typing import Optional
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QPointF,
     QPropertyAnimation,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QMouseEvent,
+    QPainter,
+    QPixmap,
+    QTextLayout,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
@@ -39,6 +51,134 @@ def _shadow_rgb_for_text(r: int, g: int, b: int) -> tuple[int, int, int]:
     """Use a dark shadow for light/mid text and a soft light halo for very dark text."""
     luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
     return (255, 255, 255) if luma < 65.0 else (0, 0, 0)
+
+
+def compute_karaoke_colors(
+    text_color_hex: str,
+    accent_hex: str,
+    transparent_mode: bool = False,
+) -> tuple[QColor, QColor]:
+    """Return ``(unsung_color, sung_highlight_color)`` for karaoke progress sweep."""
+    tr, tg, tb = hex_to_rgb(text_color_hex)
+    if normalize_hex_color(text_color_hex, "#FFFFFF") == "#FFFFFF":
+        # Default white lyrics: sweep from crisp muted white into a luminous tint of the theme accent
+        ar, ag, ab = hex_to_rgb(accent_hex)
+        hr = min(255, int(round(ar * 0.78 + 255 * 0.22)))
+        hg = min(255, int(round(ag * 0.78 + 255 * 0.22)))
+        hb = min(255, int(round(ab * 0.78 + 255 * 0.22)))
+        unsung = QColor(255, 255, 255, 138 if transparent_mode else 118)
+        sung = QColor(hr, hg, hb, 255)
+        return unsung, sung
+    # Custom lyric font color: sweep from dimmed neutral/tinted base into 100% vivid chosen color
+    unsung = QColor(tr, tg, tb, 120 if transparent_mode else 102)
+    sung = QColor(tr, tg, tb, 255)
+    return unsung, sung
+
+
+def draw_karaoke_wrapped_text(
+    painter: QPainter,
+    rect: QRect,
+    text: str,
+    font: QFont,
+    progress: float,
+    unsung_color: QColor,
+    sung_color: QColor,
+    shadow_color: Optional[QColor] = None,
+    shadow_offsets: tuple[tuple[int, int], ...] = (),
+) -> float:
+    """Draw centered word-wrapped text with true line-by-line left-to-right karaoke fill.
+
+    Returns the rendered block height in pixels.
+    """
+    if not text or rect.width() <= 4:
+        return 0.0
+
+    layout = QTextLayout(text, font)
+    opt = QTextOption(Qt.AlignmentFlag.AlignHCenter)
+    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(opt)
+
+    avail_w = float(rect.width())
+    vlines = []
+    y_acc = 0.0
+    layout.beginLayout()
+    while True:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(avail_w)
+        line.setPosition(QPointF(0.0, y_acc))
+        vlines.append(line)
+        y_acc += line.height()
+    layout.endLayout()
+
+    if not vlines or y_acc <= 0.0:
+        return 0.0
+
+    origin_x = float(rect.x())
+    origin_y = float(rect.y()) + max(0.0, (float(rect.height()) - y_acc) / 2.0)
+    origin = QPointF(origin_x, origin_y)
+
+    # 1. Optional contrasting drop shadow / outline (Transparent Mode)
+    if shadow_color is not None and shadow_offsets:
+        painter.setPen(shadow_color)
+        for dx, dy in shadow_offsets:
+            layout.draw(painter, QPointF(origin_x + dx, origin_y + dy))
+
+    # 2. Unsung base layer
+    painter.setPen(unsung_color)
+    layout.draw(painter, origin)
+
+    # 3. Sung highlight sweep clipped smoothly across each visual line in order
+    prog = max(0.0, min(1.0, float(progress)))
+    if prog > 0.001:
+        widths = [max(1.0, vl.naturalTextWidth()) for vl in vlines]
+        total_w = sum(widths)
+        filled_px = total_w * prog
+        consumed = 0.0
+        painter.setPen(sung_color)
+        for vl, w in zip(vlines, widths):
+            if filled_px <= consumed:
+                break
+            line_fill = min(w, filled_px - consumed)
+            nat = vl.naturalTextRect()
+            clip = QRectF(
+                origin_x + nat.x() - 2.0,
+                origin_y + nat.y() - 2.0,
+                line_fill + 3.0,
+                nat.height() + 4.0,
+            )
+            painter.save()
+            painter.setClipRect(clip)
+            vl.draw(painter, origin)
+            painter.restore()
+            consumed += w
+
+    return y_acc
+
+
+def compute_line_karaoke_progress(
+    lines: list[LyricLine],
+    active_index: int,
+    current_time: float,
+) -> float:
+    """Compute smooth 0.0..1.0 sung progress within the active lyric line."""
+    if not lines or active_index < 0 or active_index >= len(lines):
+        return 0.0
+    cur_line = lines[active_index]
+    start_t = cur_line.time_sec
+    if current_time <= start_t:
+        return 0.0
+    if active_index + 1 < len(lines):
+        raw_dur = lines[active_index + 1].time_sec - start_t
+    else:
+        raw_dur = 4.5
+    if raw_dur > 10.0:
+        # Large instrumental gap without an end marker: estimate natural vocal duration
+        line_dur = max(2.8, min(9.5, 1.2 + len(cur_line.text.strip()) * 0.11))
+    else:
+        line_dur = max(0.35, raw_dur)
+    return max(0.0, min(1.0, (current_time - start_t) / line_dur))
 
 
 def _apply_text_shadow(
@@ -79,6 +219,7 @@ class LyricLineLabel(QLabel):
         ui_scale: float = 1.0,
         romanized_text: str = "",
         romanization_mode: str = "off",
+        karaoke_sweep: bool = True,
     ) -> None:
         display_text = line.text if line.text.strip() else "♪  •  •  •  ♪"
         super().__init__(display_text, parent)
@@ -96,6 +237,8 @@ class LyricLineLabel(QLabel):
         self._text_color_hex = normalize_hex_color(text_color_hex, "#FFFFFF")
         self._transparent_mode = bool(transparent_mode)
         self._ui_scale = max(1.0, min(1.6, float(ui_scale)))
+        self._karaoke_sweep = bool(karaoke_sweep)
+        self._karaoke_progress: float = 0.0
 
         self.setWordWrap(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -126,14 +269,23 @@ class LyricLineLabel(QLabel):
             self._primary_text = self._orig_text
             self._sub_text = ""
 
+    def set_karaoke_progress(self, progress: float) -> None:
+        clamped = max(0.0, min(1.0, float(progress)))
+        if abs(clamped - self._karaoke_progress) >= 0.008 or (
+            clamped in (0.0, 1.0) and clamped != self._karaoke_progress
+        ):
+            self._karaoke_progress = clamped
+            if self._state == "active" and self._karaoke_sweep:
+                self.update()
+
     def _update_label_text(self) -> None:
         if not self._sub_text:
             self.setTextFormat(Qt.TextFormat.PlainText)
             self.setText(self._primary_text)
             return
 
-        if self._transparent_mode:
-            # Plain 2-line string gives QLabel exact sizeHint; paintEvent renders styled shadow text
+        if self._transparent_mode or (self._state == "active" and self._karaoke_sweep):
+            # Plain 2-line string gives QLabel exact sizeHint; paintEvent renders styled text
             self.setTextFormat(Qt.TextFormat.PlainText)
             self.setText(f"{self._primary_text}\n{self._sub_text}")
             return
@@ -167,12 +319,14 @@ class LyricLineLabel(QLabel):
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
         ui_scale: float = 1.0,
+        karaoke_sweep: bool = True,
     ) -> None:
         new_size = max(15, min(26, int(active_font_size)))
         new_family = normalize_font_family(font_family)
         new_color = normalize_hex_color(text_color_hex, "#FFFFFF")
         new_trans = bool(transparent_mode)
         new_scale = max(1.0, min(1.6, float(ui_scale)))
+        new_sweep = bool(karaoke_sweep)
         if (
             accent_hex == self._accent_hex
             and new_size == self._active_font_size
@@ -180,6 +334,7 @@ class LyricLineLabel(QLabel):
             and new_color == self._text_color_hex
             and new_trans == self._transparent_mode
             and abs(new_scale - self._ui_scale) < 0.005
+            and new_sweep == self._karaoke_sweep
         ):
             return
         self._accent_hex = accent_hex
@@ -188,12 +343,15 @@ class LyricLineLabel(QLabel):
         self._text_color_hex = new_color
         self._transparent_mode = new_trans
         self._ui_scale = new_scale
+        self._karaoke_sweep = new_sweep
         self._apply_style()
 
     def set_visual_state(self, state: str) -> None:
         if state == self._state:
             return
         self._state = state
+        if state != "active":
+            self._karaoke_progress = 0.0
         self._apply_style()
 
     def _apply_style(self) -> None:
@@ -272,16 +430,22 @@ class LyricLineLabel(QLabel):
         self._update_label_text()
 
     def paintEvent(self, event) -> None:
-        if not self._transparent_mode:
+        use_karaoke = self._state == "active" and self._karaoke_sweep
+        if not self._transparent_mode and not use_karaoke:
             super().paintEvent(event)
             return
 
-        # Zero-allocation QPainter contrasting text shadow/outline (avoids 100+ offscreen blur buffers)
+        # Zero-allocation QPainter rendering for Transparent Mode and/or Karaoke Sweep Highlight
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        if self._hovered:
+        r, g, b = hex_to_rgb(self._accent_hex)
+        if not self._transparent_mode and self._state == "active":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(r, g, b, 36))
+            painter.drawRoundedRect(self.rect(), 14, 14)
+        elif self._hovered:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 20))
             radius = 14 if self._state == "active" else 12
@@ -313,7 +477,26 @@ class LyricLineLabel(QLabel):
             fg_alpha, sh_alpha = 174, 165
             offsets = ((-1, 0), (1, 0), (0, 1), (0, 2))
 
+        sh_color = QColor(sr, sg, sb, sh_alpha) if self._transparent_mode else None
+        sh_offsets = offsets if self._transparent_mode else ()
+
         if not self._sub_text:
+            if use_karaoke:
+                unsung_col, sung_col = compute_karaoke_colors(
+                    self._text_color_hex, self._accent_hex, self._transparent_mode
+                )
+                draw_karaoke_wrapped_text(
+                    painter,
+                    text_rect,
+                    self._primary_text,
+                    painter.font(),
+                    self._karaoke_progress,
+                    unsung_col,
+                    sung_col,
+                    shadow_color=sh_color,
+                    shadow_offsets=sh_offsets,
+                )
+                return
             painter.setPen(QColor(sr, sg, sb, sh_alpha))
             for dx, dy in offsets:
                 painter.drawText(text_rect.translated(dx, dy), flags, self._primary_text)
@@ -321,7 +504,7 @@ class LyricLineLabel(QLabel):
             painter.drawText(text_rect, flags, self._primary_text)
             return
 
-        # Dual-line transparent rendering: original line on top, smaller pronunciation below
+        # Dual-line rendering: original line on top, smaller pronunciation below
         pri_font = QFont(painter.font())
         pri_px = pri_font.pixelSize() if pri_font.pixelSize() > 0 else int(round(self._active_font_size * s))
         sub_font = QFont(pri_font)
@@ -341,6 +524,38 @@ class LyricLineLabel(QLabel):
 
         pri_rect = QRect(text_rect.x(), top_y, text_rect.width(), pri_h + 2)
         sub_rect = QRect(text_rect.x(), top_y + pri_h + gap, text_rect.width(), sub_h + 2)
+
+        if use_karaoke:
+            unsung_col, sung_col = compute_karaoke_colors(
+                self._text_color_hex, self._accent_hex, self._transparent_mode
+            )
+            draw_karaoke_wrapped_text(
+                painter,
+                pri_rect,
+                self._primary_text,
+                pri_font,
+                self._karaoke_progress,
+                unsung_col,
+                sung_col,
+                shadow_color=sh_color,
+                shadow_offsets=sh_offsets,
+            )
+            sub_unsung = QColor(unsung_col.red(), unsung_col.green(), unsung_col.blue(), max(80, int(unsung_col.alpha() * 0.82)))
+            sub_sung = QColor(sung_col.red(), sung_col.green(), sung_col.blue(), 235)
+            sub_sh = QColor(sr, sg, sb, max(100, int(round(sh_alpha * 0.85)))) if self._transparent_mode else None
+            sub_off = ((-1, 0), (1, 0), (0, 1), (0, 2)) if self._transparent_mode else ()
+            draw_karaoke_wrapped_text(
+                painter,
+                sub_rect,
+                self._sub_text,
+                sub_font,
+                self._karaoke_progress,
+                sub_unsung,
+                sub_sung,
+                shadow_color=sub_sh,
+                shadow_offsets=sub_off,
+            )
+            return
 
         painter.setFont(pri_font)
         painter.setPen(QColor(sr, sg, sb, sh_alpha))
@@ -404,6 +619,8 @@ class LyricsWidget(QWidget):
         self._text_color_hex: str = "#FFFFFF"
         self._transparent_mode: bool = False
         self._ui_scale: float = 1.0
+        self._karaoke_sweep: bool = True
+        self._active_line_progress: float = 0.0
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -578,6 +795,7 @@ class LyricsWidget(QWidget):
         text_color_hex: str = "#FFFFFF",
         transparent_mode: bool = False,
         ui_scale: float = 1.0,
+        karaoke_sweep: bool = True,
     ) -> None:
         self._accent_hex = accent_hex
         self._active_font_size = max(15, min(26, int(active_font_size)))
@@ -585,6 +803,7 @@ class LyricsWidget(QWidget):
         self._text_color_hex = normalize_hex_color(text_color_hex, "#FFFFFF")
         self._transparent_mode = bool(transparent_mode)
         self._ui_scale = max(1.0, min(1.6, float(ui_scale)))
+        self._karaoke_sweep = bool(karaoke_sweep)
 
         tr, tg, tb = hex_to_rgb(self._text_color_hex)
         shadow_rgb = _shadow_rgb_for_text(tr, tg, tb)
@@ -617,6 +836,7 @@ class LyricsWidget(QWidget):
                 text_color_hex=self._text_color_hex,
                 transparent_mode=self._transparent_mode,
                 ui_scale=self._ui_scale,
+                karaoke_sweep=self._karaoke_sweep,
             )
         if self._line_widgets:
             QTimer.singleShot(20, self._scroll_active_to_center)
@@ -691,6 +911,7 @@ class LyricsWidget(QWidget):
                     ui_scale=self._ui_scale,
                     romanized_text=rom,
                     romanization_mode=self._romanization_mode,
+                    karaoke_sweep=self._karaoke_sweep,
                 )
                 label.line_clicked.connect(self._on_line_clicked)
                 self._synced_layout.addWidget(label)
@@ -723,19 +944,30 @@ class LyricsWidget(QWidget):
             show_search=True,
         )
 
+    @property
+    def active_line_progress(self) -> float:
+        return self._active_line_progress
+
     def update_time(self, current_time: float, force: bool = False) -> None:
-        """Highlight the active lyric line for ``current_time`` and smoothly center it."""
+        """Highlight the active lyric line for ``current_time``, update karaoke fill, and center it."""
         if not self._lines:
+            self._active_line_progress = 0.0
             return
 
         new_idx = find_active_line_index(self._lines, current_time)
+        prog = compute_line_karaoke_progress(self._lines, new_idx, current_time)
+        self._active_line_progress = prog
+
         if not force and new_idx == self._active_index:
+            if 0 <= new_idx < len(self._line_widgets):
+                self._line_widgets[new_idx].set_karaoke_progress(prog)
             return
 
         self._active_index = new_idx
         for idx, widget in enumerate(self._line_widgets):
             if idx == new_idx:
                 widget.set_visual_state("active")
+                widget.set_karaoke_progress(prog)
             elif idx == new_idx + 1:
                 widget.set_visual_state("next")
             elif idx < new_idx:

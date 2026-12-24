@@ -132,7 +132,12 @@ from ..theme import (
 from .history_panel import HistoryPanel
 from .icons import IconButton, render_vector_icon
 from .lyrics_picker_panel import LyricsPickerPanel
-from .lyrics_widget import LyricLineLabel, LyricsWidget
+from .lyrics_widget import (
+    LyricLineLabel,
+    LyricsWidget,
+    compute_karaoke_colors,
+    draw_karaoke_wrapped_text,
+)
 from .settings_panel import SettingsPanel
 from .theme_panel import ThemePanel
 from .toast_banner import ToastBanner, is_windows_dnd_active
@@ -314,7 +319,10 @@ class OverlayLyricsCanvas(QWidget):
         self._base_font_size: int = 19
         self._font_family: str = ""
         self._text_color_hex: str = "#FFFFFF"
+        self._accent_hex: str = "#38BDF8"
         self._transparent_mode: bool = False
+        self._karaoke_sweep: bool = True
+        self._karaoke_progress: float = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -339,11 +347,34 @@ class OverlayLyricsCanvas(QWidget):
             self._text_color_hex = cleaned
             self.update()
 
+    def set_accent_color(self, hex_color: str) -> None:
+        cleaned = normalize_hex_color(hex_color, "#38BDF8")
+        if cleaned != self._accent_hex:
+            self._accent_hex = cleaned
+            self.update()
+
     def set_transparent_mode(self, enabled: bool) -> None:
         flag = bool(enabled)
         if flag != self._transparent_mode:
             self._transparent_mode = flag
             self.update()
+
+    def set_karaoke_sweep(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._karaoke_sweep:
+            self._karaoke_sweep = flag
+            self.update()
+
+    def set_karaoke_progress(self, progress: float) -> bool:
+        clamped = max(0.0, min(1.0, float(progress)))
+        if abs(clamped - self._karaoke_progress) >= 0.012 or (
+            clamped in (0.0, 1.0) and clamped != self._karaoke_progress
+        ):
+            self._karaoke_progress = clamped
+            if self._karaoke_sweep:
+                self.update()
+                return True
+        return False
 
     def _make_font(self) -> QFont:
         if self._font_family:
@@ -408,16 +439,34 @@ class OverlayLyricsCanvas(QWidget):
         luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
         sr, sg, sb = (255, 255, 255) if luma < 65.0 else (0, 0, 0)
 
-        # Draw active lyric line (with crisp contrasting outline/drop shadow in transparent mode)
+        # Draw active lyric line (with karaoke sweep highlight and/or transparent outline)
         painter.setFont(cur_font)
         cur_rect = QRect(pad_x, top_y, avail_w, cur_draw_h)
         cur_flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
-        if self._transparent_mode:
-            painter.setPen(QColor(sr, sg, sb, 220))
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2)):
-                painter.drawText(cur_rect.translated(dx, dy), cur_flags, self._current_text)
-        painter.setPen(QColor(tr, tg, tb, 255 if self._transparent_mode else 250))
-        painter.drawText(cur_rect, cur_flags, self._current_text)
+        sh_offsets = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, 2), (0, 2), (1, 2))
+        if self._karaoke_sweep and self._karaoke_progress > 0.0:
+            unsung_col, sung_col = compute_karaoke_colors(
+                self._text_color_hex, self._accent_hex, self._transparent_mode
+            )
+            sh_col = QColor(sr, sg, sb, 220) if self._transparent_mode else None
+            draw_karaoke_wrapped_text(
+                painter,
+                cur_rect,
+                self._current_text,
+                cur_font,
+                self._karaoke_progress,
+                unsung_col,
+                sung_col,
+                shadow_color=sh_col,
+                shadow_offsets=sh_offsets if self._transparent_mode else (),
+            )
+        else:
+            if self._transparent_mode:
+                painter.setPen(QColor(sr, sg, sb, 220))
+                for dx, dy in sh_offsets:
+                    painter.drawText(cur_rect.translated(dx, dy), cur_flags, self._current_text)
+            painter.setPen(QColor(tr, tg, tb, 255 if self._transparent_mode else 250))
+            painter.drawText(cur_rect, cur_flags, self._current_text)
 
         # Draw upcoming lyric line (elided cleanly to 1 line so it never overflows)
         if has_next:
@@ -3115,6 +3164,7 @@ class MainWindow(QWidget):
             cfg.lyric_font_family,
             cfg.lyric_text_color,
             cfg.lyrics_only_transparent,
+            cfg.karaoke_sweep,
             self._ui_scale,
         )
         if lyric_style_key != self._last_lyric_style_key:
@@ -3126,6 +3176,7 @@ class MainWindow(QWidget):
                 text_color_hex=cfg.lyric_text_color,
                 transparent_mode=cfg.lyrics_only_transparent,
                 ui_scale=self._ui_scale,
+                karaoke_sweep=cfg.karaoke_sweep,
             )
 
         self._settings_panel.set_theme_config(cfg)
@@ -3146,7 +3197,9 @@ class MainWindow(QWidget):
         self._overlay_canvas.set_base_font_size(cfg.lyric_font_size)
         self._overlay_canvas.set_font_family(cfg.lyric_font_family)
         self._overlay_canvas.set_text_color(cfg.lyric_text_color)
+        self._overlay_canvas.set_accent_color(cfg.accent_color)
         self._overlay_canvas.set_transparent_mode(cfg.lyrics_only_transparent)
+        self._overlay_canvas.set_karaoke_sweep(cfg.karaoke_sweep)
         if self._overlay_mode:
             if self._lyrics_widget.has_synced_lyrics:
                 cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
@@ -3997,11 +4050,15 @@ class MainWindow(QWidget):
                 self._timer_label.setText(ts)
         self._lyrics_widget.update_time(current_time)
 
-        # Belt-and-suspenders: keep Overlay canvas locked to active lyrics even if a signal was missed
+        # Belt-and-suspenders: keep Overlay canvas locked to active lyrics & karaoke sweep
         overlay_text_changed = False
+        overlay_sweep_changed = False
         if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
             cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
             overlay_text_changed = self._overlay_canvas.set_lines(cur_line, nxt_line)
+            overlay_sweep_changed = self._overlay_canvas.set_karaoke_progress(
+                self._lyrics_widget.active_line_progress
+            )
 
         # Update slim bottom progress bar in Compact Overlay Mode (skip repaints when hidden)
         if self._overlay_mode:
@@ -4022,7 +4079,7 @@ class MainWindow(QWidget):
                 self._overlay_progress_px = px
                 if self.isVisible():
                     self.repaint()
-            elif progress_bar_visible and px != self._overlay_progress_px:
+            elif overlay_sweep_changed or (progress_bar_visible and px != self._overlay_progress_px):
                 self._overlay_progress_px = px
                 self.update()
 

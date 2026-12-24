@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase
+from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -25,9 +25,68 @@ from ..theme import (
     LYRIC_COLOR_SWATCHES,
     THEME_PRESETS,
     ThemeConfig,
+    hex_to_rgb,
     normalize_font_family,
 )
 from .controls import IgnoreWheelFilter, SettingsCard, SettingToggleRow
+from .lyrics_widget import compute_karaoke_colors, draw_karaoke_wrapped_text
+
+
+class _LyricsPreviewBanner(QWidget):
+    """Live typography preview showing the chosen font, color, size, and Karaoke Progress Fill."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._text = "♪ Singing along in real time ♪"
+        self._font_family = ""
+        self._text_color = "#FFFFFF"
+        self._accent_color = "#38BDF8"
+        self._font_px = 19
+        self._karaoke_sweep = True
+        self.setMinimumHeight(44)
+
+    def set_preview_style(
+        self,
+        font_family: str,
+        text_color: str,
+        accent_color: str,
+        font_px: int,
+        karaoke_sweep: bool,
+    ) -> None:
+        self._font_family = font_family
+        self._text_color = text_color
+        self._accent_color = accent_color
+        self._font_px = max(14, min(32, int(font_px)))
+        self._karaoke_sweep = bool(karaoke_sweep)
+        self.setFixedHeight(max(44, self._font_px + 26))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 56))
+        painter.drawRoundedRect(self.rect(), 11, 11)
+
+        font = QFont(self._font_family) if self._font_family else QFont(self.font())
+        font.setWeight(QFont.Weight.Bold)
+        font.setPixelSize(self._font_px)
+        painter.setFont(font)
+
+        inner = QRect(12, 4, max(20, self.width() - 24), max(20, self.height() - 8))
+        if self._karaoke_sweep:
+            unsung, sung = compute_karaoke_colors(self._text_color, self._accent_color, False)
+            draw_karaoke_wrapped_text(painter, inner, self._text, font, 0.62, unsung, sung)
+        else:
+            r, g, b = hex_to_rgb(self._text_color)
+            painter.setPen(QColor(r, g, b, 250))
+            painter.drawText(
+                inner,
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                self._text,
+            )
 
 _CURATED_LYRIC_FONTS: tuple[str, ...] = (
     "Segoe UI",
@@ -263,10 +322,17 @@ class ThemePanel(QWidget):
         typo_card = SettingsCard("Lyrics Typography", parent=body)
         tc = typo_card.body_layout
 
-        self._font_preview_lbl = QLabel("♪ Singing along in real time ♪", typo_card)
-        self._font_preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._font_preview_lbl.setWordWrap(True)
+        self._font_preview_lbl = _LyricsPreviewBanner(typo_card)
         tc.addWidget(self._font_preview_lbl)
+
+        self._karaoke_sweep_cb = SettingToggleRow(
+            "Karaoke Progress Fill",
+            "Highlight lyrics left-to-right as each line is sung",
+            checked=self._config.karaoke_sweep,
+            parent=typo_card,
+        )
+        self._karaoke_sweep_cb.toggled.connect(self._on_karaoke_sweep_toggled)
+        tc.addWidget(self._karaoke_sweep_cb)
 
         ff_lbl = QLabel("Font Family", typo_card)
         ff_lbl.setObjectName("SettingSectionLabel")
@@ -353,6 +419,7 @@ class ThemePanel(QWidget):
     def set_accent_color(self, hex_color: str) -> None:
         self._transparent_cb.set_accent_color(hex_color)
         self._dynamic_tint_cb.set_accent_color(hex_color)
+        self._karaoke_sweep_cb.set_accent_color(hex_color)
 
     def set_ui_scale(self, scale: float) -> None:
         s = max(1.0, min(1.6, float(scale)))
@@ -361,6 +428,7 @@ class ThemePanel(QWidget):
         self._ui_scale = s
         self._transparent_cb.set_ui_scale(s)
         self._dynamic_tint_cb.set_ui_scale(s)
+        self._karaoke_sweep_cb.set_ui_scale(s)
 
         preset_px = int(round(11 * s))
         preset_py = int(round(7 * s))
@@ -457,6 +525,10 @@ class ThemePanel(QWidget):
         self._dynamic_tint_cb.setChecked(self._config.dynamic_cover_tint)
         self._dynamic_tint_cb.blockSignals(False)
 
+        self._karaoke_sweep_cb.blockSignals(True)
+        self._karaoke_sweep_cb.setChecked(self._config.karaoke_sweep)
+        self._karaoke_sweep_cb.blockSignals(False)
+
         self._opacity_slider.blockSignals(True)
         self._opacity_slider.setValue(self._config.background_opacity)
         self._opacity_slider.blockSignals(False)
@@ -546,23 +618,13 @@ class ThemePanel(QWidget):
         return 0 if not needle else -1
 
     def _update_font_preview(self) -> None:
-        fam = self._config.lyric_font_family
-        font_rule = f'font-family: "{fam}";' if fam else ""
         preview_px = int(round(max(14, min(22, self._config.lyric_font_size)) * self._ui_scale))
-        pad_y = int(round(10 * self._ui_scale))
-        color_hex = self._config.lyric_text_color
-        self._font_preview_lbl.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {color_hex};
-                {font_rule}
-                font-size: {preview_px}px;
-                font-weight: 700;
-                background-color: rgba(0, 0, 0, 0.22);
-                border-radius: 11px;
-                padding: {pad_y}px 14px;
-            }}
-            """
+        self._font_preview_lbl.set_preview_style(
+            font_family=self._config.lyric_font_family,
+            text_color=self._config.lyric_text_color,
+            accent_color=self._config.accent_color,
+            font_px=preview_px,
+            karaoke_sweep=self._config.karaoke_sweep,
         )
 
     def _emit_updated(self) -> None:
@@ -605,6 +667,10 @@ class ThemePanel(QWidget):
 
     def _on_dynamic_tint_toggled(self, checked: bool) -> None:
         self._config.dynamic_cover_tint = bool(checked)
+        self._emit_updated()
+
+    def _on_karaoke_sweep_toggled(self, checked: bool) -> None:
+        self._config.karaoke_sweep = bool(checked)
         self._emit_updated()
 
     def _on_opacity_changed(self, value: int) -> None:

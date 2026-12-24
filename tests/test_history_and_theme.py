@@ -111,6 +111,7 @@ class TestThemeStoreAndConfig:
         assert default_cfg.lyric_font_family == ""
         assert default_cfg.lyric_text_color == "#FFFFFF"
         assert default_cfg.lyrics_only_transparent is False
+        assert default_cfg.karaoke_sweep is True
 
         custom = ThemeConfig(
             preset="aurora",
@@ -121,6 +122,7 @@ class TestThemeStoreAndConfig:
             lyric_font_family="Georgia",
             lyric_text_color="#fde047",
             lyrics_only_transparent=True,
+            karaoke_sweep=False,
         )
         store.save(custom)
         reloaded = store.load()
@@ -132,6 +134,7 @@ class TestThemeStoreAndConfig:
         assert reloaded.lyric_font_family == "Georgia"
         assert reloaded.lyric_text_color == "#FDE047"
         assert reloaded.lyrics_only_transparent is True
+        assert reloaded.karaoke_sweep is False
 
     def test_invalid_preset_and_hex_fallback(self) -> None:
         cfg = ThemeConfig.from_dict(

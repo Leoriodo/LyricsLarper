@@ -140,6 +140,7 @@ class ThemeConfig:
     lyric_font_family: str = ""
     lyric_text_color: str = "#FFFFFF"
     lyrics_only_transparent: bool = False
+    karaoke_sweep: bool = True
 
     def normalized(self) -> "ThemeConfig":
         preset_key = self.preset if self.preset in THEME_PRESETS else "midnight"
@@ -153,6 +154,7 @@ class ThemeConfig:
             lyric_font_family=normalize_font_family(self.lyric_font_family),
             lyric_text_color=normalize_hex_color(self.lyric_text_color, "#FFFFFF"),
             lyrics_only_transparent=bool(self.lyrics_only_transparent),
+            karaoke_sweep=bool(self.karaoke_sweep),
         )
 
     @property
@@ -187,6 +189,7 @@ class ThemeConfig:
             lyric_font_family=normalize_font_family(str(data.get("lyric_font_family") or "")),
             lyric_text_color=normalize_hex_color(str(data.get("lyric_text_color") or "#FFFFFF"), "#FFFFFF"),
             lyrics_only_transparent=bool(data.get("lyrics_only_transparent", False)),
+            karaoke_sweep=bool(data.get("karaoke_sweep", True)),
         ).normalized()
 
 
