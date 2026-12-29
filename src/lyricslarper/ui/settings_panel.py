@@ -400,13 +400,14 @@ class SettingsPanel(QWidget):
 
         layout.addWidget(ov_card)
 
-        # Card 2: Game Profiles
-        gp_card = SettingsCard("Game Profiles", parent=body)
+        # Card 2: Saved App & Game Positions
+        gp_card = SettingsCard("Saved App & Game Positions", parent=body)
         gc = gp_card.body_layout
 
         gp_hint = QLabel(
-            "Whenever a profiled game is focused, the overlay automatically saves wherever you drag or leave it. "
-            "Click-Through lets your mouse clicks pass straight through the lyrics into the game (toggle with Ctrl+Alt+T or the tray icon).",
+            "Drag the Compact Overlay while any app or game is focused and LyricsLarper automatically "
+            "remembers its exact position for that app. Turn on Auto for any game to launch the overlay "
+            "automatically when you play it (toggle Click-Through anytime with Ctrl+Alt+T or the tray icon).",
             gp_card,
         )
         gp_hint.setObjectName("SettingHintLabel")
@@ -683,6 +684,20 @@ class SettingsPanel(QWidget):
     # Settings Load / Save
     # ------------------------------------------------------------------
 
+    def sync_runtime_settings(
+        self,
+        settings: AppSettings,
+        rebuild_profiles: bool = True,
+    ) -> None:
+        """Keep SettingsPanel synced with live geometry & auto-saved overlay positions."""
+        norm = settings.normalized()
+        profiles_changed = norm.game_profiles != self._settings.game_profiles
+        self._settings.normal_geometry = norm.normal_geometry
+        self._settings.overlay_position = norm.overlay_position
+        self._settings.game_profiles = norm.game_profiles
+        if rebuild_profiles and profiles_changed:
+            self._rebuild_game_profiles_list()
+
     def set_settings(self, settings: AppSettings) -> None:
         self._settings = settings.normalized()
 
@@ -957,17 +972,25 @@ class SettingsPanel(QWidget):
 
         profiles = self._settings.get_game_profiles()
         if not profiles:
-            empty = QLabel("No game profiles yet.", self._gp_list_container)
+            empty = QLabel(
+                "No saved app positions yet. Drag the Compact Overlay while an app or game is focused, or add one above.",
+                self._gp_list_container,
+            )
             empty.setObjectName("SettingHintLabel")
+            empty.setWordWrap(True)
             self._gp_list_layout.addWidget(empty)
             return
 
         for prof in profiles:
             card = QFrame(self._gp_list_container)
             card.setObjectName("HistoryCard")
-            row = QHBoxLayout(card)
-            row.setContentsMargins(10, 6, 8, 6)
-            row.setSpacing(6)
+            col = QVBoxLayout(card)
+            col.setContentsMargins(10, 7, 8, 7)
+            col.setSpacing(6)
+
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(6)
 
             meta = QLabel(
                 f"<b>{prof.label}</b><br>"
@@ -976,12 +999,42 @@ class SettingsPanel(QWidget):
                 card,
             )
             meta.setTextFormat(Qt.TextFormat.RichText)
-            row.addWidget(meta, 1)
+            top_row.addWidget(meta, 1)
+
+            del_btn = QPushButton("×", card)
+            del_btn.setObjectName("HistoryDeleteBtn")
+            del_btn.setFixedWidth(24)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip("Remove saved position")
+            del_btn.clicked.connect(
+                lambda _=False, pname=prof.process_name: self._on_delete_game_profile(pname)
+            )
+            top_row.addWidget(del_btn)
+            col.addLayout(top_row)
+
+            ctrl_row = QHBoxLayout()
+            ctrl_row.setContentsMargins(0, 0, 0, 0)
+            ctrl_row.setSpacing(6)
+
+            auto_tag = QLabel("Auto-Overlay", card)
+            auto_tag.setObjectName("SettingHintLabel")
+            auto_tag.setToolTip("Automatically open Compact Overlay whenever this app/game is focused")
+            ctrl_row.addWidget(auto_tag)
+
+            auto_sw = ToggleSwitch(checked=prof.auto_activate, accent_hex=self._accent_hex, parent=card)
+            auto_sw.set_ui_scale(self._ui_scale)
+            auto_sw.setToolTip("Auto-open Compact Overlay when focused (off = remember position only)")
+            auto_sw.toggled.connect(
+                lambda checked, pname=prof.process_name: self._on_toggle_profile_auto(pname, checked)
+            )
+            ctrl_row.addWidget(auto_sw)
+
+            ctrl_row.addStretch(1)
 
             ct_tag = QLabel("Click-Through", card)
             ct_tag.setObjectName("SettingHintLabel")
             ct_tag.setToolTip("Mouse clicks pass through the lyrics straight into your game")
-            row.addWidget(ct_tag)
+            ctrl_row.addWidget(ct_tag)
 
             ghost_sw = ToggleSwitch(checked=prof.click_through, accent_hex=self._accent_hex, parent=card)
             ghost_sw.set_ui_scale(self._ui_scale)
@@ -989,19 +1042,24 @@ class SettingsPanel(QWidget):
             ghost_sw.toggled.connect(
                 lambda checked, pname=prof.process_name: self._on_toggle_profile_ghost(pname, checked)
             )
-            row.addWidget(ghost_sw)
-
-            del_btn = QPushButton("×", card)
-            del_btn.setObjectName("HistoryDeleteBtn")
-            del_btn.setFixedWidth(24)
-            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            del_btn.setToolTip("Remove game profile")
-            del_btn.clicked.connect(
-                lambda _=False, pname=prof.process_name: self._on_delete_game_profile(pname)
-            )
-            row.addWidget(del_btn)
+            ctrl_row.addWidget(ghost_sw)
+            col.addLayout(ctrl_row)
 
             self._gp_list_layout.addWidget(card)
+
+    def _on_toggle_profile_auto(self, proc_name: str, auto_activate: bool) -> None:
+        profiles = self._settings.get_game_profiles()
+        for p in profiles:
+            if p.process_name.lower() == proc_name.lower():
+                p.auto_activate = bool(auto_activate)
+                break
+        self._settings.set_game_profiles(profiles)
+        if auto_activate and not self._settings.auto_game_overlay:
+            self._settings.auto_game_overlay = True
+            self._auto_game_overlay_cb.blockSignals(True)
+            self._auto_game_overlay_cb.setChecked(True)
+            self._auto_game_overlay_cb.blockSignals(False)
+        self.settings_changed.emit(self._settings.normalized())
 
     def _on_toggle_profile_ghost(self, proc_name: str, ghost: bool) -> None:
         profiles = self._settings.get_game_profiles()

@@ -63,7 +63,7 @@ def clamp_rect_to_screens(
 
 @dataclass
 class GameOverlayProfile:
-    """Saved Compact Overlay placement & Ghost Mode rule for a specific game executable."""
+    """Saved Compact Overlay placement & behavior rule for a specific app or game executable."""
 
     process_name: str
     display_name: str = ""
@@ -71,6 +71,7 @@ class GameOverlayProfile:
     overlay_y: int = 40
     click_through: bool = True
     enabled: bool = True
+    auto_activate: bool = True
 
     @property
     def label(self) -> str:
@@ -98,6 +99,7 @@ class GameOverlayProfile:
             overlay_y=oy,
             click_through=bool(self.click_through),
             enabled=bool(self.enabled),
+            auto_activate=bool(self.auto_activate),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -120,6 +122,7 @@ class GameOverlayProfile:
             overlay_y=data.get("overlay_y", 40),
             click_through=bool(data.get("click_through", True)),
             enabled=bool(data.get("enabled", True)),
+            auto_activate=bool(data.get("auto_activate", True)),
         ).normalized()
 
 

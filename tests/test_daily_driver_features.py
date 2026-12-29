@@ -755,3 +755,43 @@ class TestOptionalHotkeysAndGameProfiles:
         assert tl == (28, 28)
         assert tc == (700, 28)
         assert br == (1372, 924)
+
+    def test_auto_activate_flag_and_app_position_helpers(self, tmp_path: Path) -> None:
+        from lyricslarper.game_profiles import derive_app_display_name, is_shell_process
+
+        # Legacy dict without auto_activate defaults to True
+        legacy = GameOverlayProfile.from_dict(
+            {"process_name": "deadlock.exe", "overlay_x": 2026, "overlay_y": 105}
+        )
+        assert legacy is not None
+        assert legacy.auto_activate is True
+
+        # Position-only profile (auto_activate=False) persists & only matches when require_auto_activate=False
+        store = SettingsStore(path=tmp_path / "settings.json")
+        s = AppSettings()
+        s.set_game_profiles(
+            [
+                GameOverlayProfile("deadlock.exe", "Deadlock", 2026, 105, True, auto_activate=True),
+                GameOverlayProfile("chrome.exe", "Chrome", 1800, 60, False, auto_activate=False),
+            ]
+        )
+        store.save(s)
+        reloaded = store.load().get_game_profiles()
+        assert reloaded[0].auto_activate is True
+        assert reloaded[1].auto_activate is False
+
+        assert match_game_profile("chrome.exe", reloaded, require_auto_activate=False) == reloaded[1]
+        assert match_game_profile("chrome.exe", reloaded, require_auto_activate=True) is None
+        assert match_game_profile("deadlock.exe", reloaded, require_auto_activate=True) == reloaded[0]
+
+        assert derive_app_display_name("stremio-shell-ng.exe", "Stremio - Home") == "Stremio"
+        assert derive_app_display_name("VALORANT-Win64-Shipping.exe") == "VALORANT"
+        assert derive_app_display_name("my_indie_game.exe", "Hades II") == "Hades II"
+        assert is_shell_process("StartMenuExperienceHost.exe") is True
+        assert is_shell_process("explorer.exe") is True
+        assert is_shell_process("deadlock.exe") is False
+
+        # Multi-monitor clamping with portrait secondary (negative Y) and fullscreen bottom edge
+        dual = [(0, 0, 2560, 1440), (2560, -665, 1440, 2560)]
+        assert clamp_rect_to_screens(2026, 1300, 520, 128, dual) == (2026, 1300, 520, 128)
+        assert clamp_rect_to_screens(2700, -400, 520, 128, dual) == (2700, -400, 520, 128)
