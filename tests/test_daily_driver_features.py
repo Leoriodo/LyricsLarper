@@ -672,6 +672,53 @@ class TestSmtcTrackSkipAutoDetection:
         assert win._pending_skip_app_id == "Helium"
         assert win._pending_skip_track == ("Flaca", "Cultura Profética")
 
+    def test_unbound_track_does_not_lock_out_known_music_app_or_album_skip(self) -> None:
+        from types import SimpleNamespace
+
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=True)
+        win._current_track = TrackInfo(title="台风", artist="Renran")
+        win._bound_smtc_app_id = None
+        win._last_music_smtc_app_id = "Helium"
+
+        # Unrelated media player without album is still ignored
+        win._media_observer = SimpleNamespace(get_session_by_id=lambda _aid: None)
+        win._on_smtc_track_changed("Anime Ep 12", "", "Anime Ep 11", "", True, "stremio-shell-ng.exe")
+        assert win._smtc_skip_timer.isActive() is False
+
+        # Known music app skipping to a new track recovers automatically instead of staying locked out
+        win._on_smtc_track_changed(
+            "There Is a Light That Never Goes Out",
+            "The Smiths",
+            "The Illest Villains",
+            "Madvillain",
+            True,
+            "Helium",
+        )
+        assert win._smtc_skip_timer.isActive() is True
+        assert win._pending_skip_track == ("There Is a Light That Never Goes Out", "The Smiths")
+
+    def test_pause_mid_fallback_capture_cancels_worker_and_waits_for_play(self) -> None:
+        cancelled: list[bool] = []
+
+        class _FakeWorker:
+            def isRunning(self) -> bool:
+                return True
+
+            def request_cancel(self) -> None:
+                cancelled.append(True)
+
+        win = self._make_window_stub(auto_media_sync=True, auto_spot=True)
+        win._pending_skip_track = ("Eres Mi Vela", "Mauro")
+        win._pending_skip_app_id = "Helium"
+        win._smtc_fallback_pending = True
+        win._worker = _FakeWorker()
+
+        win._on_smtc_playback_changed(False, "Eres Mi Vela", "Mauro", "Helium")
+        assert cancelled == [True]
+        assert win._smtc_fallback_pending is False
+        assert win._pending_skip_waiting_play is True
+        assert win._smtc_skip_timer.isActive() is False
+
     def test_soft_drift_correction_fixes_buffering_drift_while_preserving_user_nudge(self) -> None:
         from types import SimpleNamespace
 

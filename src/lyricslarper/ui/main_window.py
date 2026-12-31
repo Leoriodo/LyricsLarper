@@ -1227,6 +1227,7 @@ class MainWindow(QWidget):
         self._paused_at_time: float = 0.0
         self._auto_spot_cooldown_until: float = 0.0
         self._bound_smtc_app_id: Optional[str] = None
+        self._last_music_smtc_app_id: Optional[str] = None
         self._bound_smtc_track: Optional[tuple[str, str]] = None
         self._smtc_intro_offset: Optional[float] = None
         self._last_drift_check_mono: float = 0.0
@@ -3628,6 +3629,8 @@ class MainWindow(QWidget):
             return
 
         self._bound_smtc_app_id = chosen.app_id
+        if chosen.app_id:
+            self._last_music_smtc_app_id = chosen.app_id
         self._bound_smtc_track = (chosen.title, chosen.artist)
 
         now_mono = time.monotonic()
@@ -3895,6 +3898,11 @@ class MainWindow(QWidget):
         ):
             if not is_playing:
                 self._smtc_skip_timer.stop()
+                self._smtc_fallback_pending = False
+                if self._smtc_resolve_worker is not None and self._smtc_resolve_worker.isRunning():
+                    self._smtc_resolve_worker.request_cancel()
+                if self._worker is not None and self._worker.isRunning():
+                    self._worker.request_cancel()
                 self._pending_skip_waiting_play = True
                 self._set_status("Track skipped (paused)")
             elif self._pending_skip_waiting_play:
@@ -3903,8 +3911,10 @@ class MainWindow(QWidget):
                 self._smtc_skip_timer.start(1200)
             return
 
-        if self._current_track is None:
-            # Auto-spot on first Play when both Auto-Spot and SMTC are enabled
+        if self._current_track is None or (
+            self._bound_smtc_app_id is None and self._is_paused
+        ):
+            # Auto-spot on Play when idle (or after an unbound track ended/paused)
             if (
                 is_playing
                 and self._settings.auto_spot
@@ -3915,11 +3925,14 @@ class MainWindow(QWidget):
             ):
                 observer = getattr(self, "_media_observer", None)
                 info = observer.get_session_by_id(app_id) if observer is not None else None
+                is_known_music_app = bool(app_id) and app_id == getattr(
+                    self, "_last_music_smtc_app_id", None
+                )
                 if (
                     info is not None
                     and info.title
                     and info.artist
-                    and bool(info.album)
+                    and (bool(info.album) or is_known_music_app)
                     and info.live_pos_sec is not None
                     and info.end_sec > 0.0
                 ):
@@ -3928,13 +3941,14 @@ class MainWindow(QWidget):
                     self._pending_skip_waiting_play = False
                     self._set_status("Playing detected → loading lyrics...")
                     logger.info(
-                        "SMTC first-play auto-spot [%s]: '%s' (%s)",
+                        "SMTC play auto-spot [%s]: '%s' (%s)",
                         app_id,
                         smtc_title,
                         smtc_artist,
                     )
                     self._smtc_skip_timer.start(700)
-            return
+            if self._current_track is None:
+                return
         # Ignore unrelated media sessions (e.g. pausing a separate video while listening to Discord)
         if not self._smtc_matches_active_track(smtc_title, smtc_artist, app_id):
             logger.info(
@@ -3980,6 +3994,23 @@ class MainWindow(QWidget):
             or (bool(app_id) and app_id == self._bound_smtc_app_id)
         )
 
+        # If the current track is NOT actively bound to any SMTC app (e.g. a previous Shazam
+        # fallback failed/mismatched), never permanently lock out the user's known music player
+        # or a structured music track (title + artist + album + duration).
+        matched_unbound_music = False
+        if (
+            self._current_track is not None
+            and self._bound_smtc_app_id is None
+            and self._source_mode == AudioSourceMode.SYSTEM
+        ):
+            if bool(app_id) and app_id == getattr(self, "_last_music_smtc_app_id", None):
+                matched_unbound_music = True
+            elif is_playing and new_title and new_artist:
+                observer = getattr(self, "_media_observer", None)
+                info = observer.get_session_by_id(app_id) if observer is not None else None
+                if info is not None and bool(info.album) and info.end_sec > 0.0:
+                    matched_unbound_music = True
+
         # Ignore redundant notifications for the currently loaded song unless returning from a skip
         if (
             not matched_pending
@@ -3989,7 +4020,7 @@ class MainWindow(QWidget):
             return
 
         if self._current_track is not None or self._pending_skip_track is not None:
-            if not matched_pending and not matched_current:
+            if not matched_pending and not matched_current and not matched_unbound_music:
                 logger.info(
                     "Ignored SMTC track skip from unrelated media [%s]: '%s' (%s) -> '%s' (%s)",
                     app_id,
@@ -4108,6 +4139,8 @@ class MainWindow(QWidget):
         self._capture_started_at = capture_started_at
         self._user_nudge_sec = self._nudge_store.get(track)
         self._bound_smtc_app_id = app_id
+        if app_id:
+            self._last_music_smtc_app_id = app_id
         self._bound_smtc_track = (raw_title, raw_artist)
         self._smtc_intro_offset = 0.0
         self._is_paused = False
@@ -4145,7 +4178,11 @@ class MainWindow(QWidget):
             self._identify_lock.release()
         if getattr(self, "_smtc_fallback_pending", False):
             self._smtc_fallback_pending = False
-            if not self._quitting and not self._smtc_skip_timer.isActive():
+            if (
+                not self._quitting
+                and not self._smtc_skip_timer.isActive()
+                and not self._pending_skip_waiting_play
+            ):
                 self.trigger_identify(allow_smtc=False)
 
     def _on_smtc_seeked(
@@ -4159,7 +4196,7 @@ class MainWindow(QWidget):
         if self._demo_mode or self._current_track is None or not self._settings.auto_media_sync:
             return
         if not self._smtc_matches_active_track(smtc_title, smtc_artist, app_id):
-            logger.info(
+            logger.debug(
                 "Ignored SMTC seek (%.1fs) from unrelated media [%s]: '%s' (%s) (active: %s)",
                 delta_sec,
                 app_id,
