@@ -142,6 +142,7 @@ class AppSettings:
     always_on_top: bool = False
     auto_spot: bool = False
     auto_media_sync: bool = True
+    plain_auto_scroll: bool = True
     auto_game_overlay: bool = False
     game_profiles: list[dict[str, Any]] = field(default_factory=list)
     vocal_fallback_enabled: bool = True
@@ -237,6 +238,7 @@ class AppSettings:
             always_on_top=bool(self.always_on_top),
             auto_spot=bool(self.auto_spot),
             auto_media_sync=bool(self.auto_media_sync),
+            plain_auto_scroll=bool(self.plain_auto_scroll),
             auto_game_overlay=bool(self.auto_game_overlay),
             game_profiles=norm_profiles,
             vocal_fallback_enabled=bool(self.vocal_fallback_enabled),
@@ -270,6 +272,7 @@ class AppSettings:
             always_on_top=bool(data.get("always_on_top", False)),
             auto_spot=bool(data.get("auto_spot", False)),
             auto_media_sync=bool(data.get("auto_media_sync", True)),
+            plain_auto_scroll=bool(data.get("plain_auto_scroll", True)),
             auto_game_overlay=bool(data.get("auto_game_overlay", False)),
             game_profiles=raw_profiles,
             vocal_fallback_enabled=bool(data.get("vocal_fallback_enabled", True)),

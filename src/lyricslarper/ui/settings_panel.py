@@ -218,6 +218,7 @@ class SettingsPanel(QWidget):
         self._toggle_rows: list[SettingToggleRow] = [
             self._auto_spot_cb,
             self._smtc_cb,
+            self._plain_scroll_cb,
             self._vocal_cb,
             self._ov_transparent_cb,
             self._auto_game_overlay_cb,
@@ -257,6 +258,14 @@ class SettingsPanel(QWidget):
             self._smtc_cb.setToolTip("Requires winrt-Windows.Media.Control on Windows")
         self._smtc_cb.toggled.connect(self._on_smtc_toggled)
         sc.addWidget(self._smtc_cb)
+
+        self._plain_scroll_cb = SettingToggleRow(
+            "Auto-scroll unsynced lyrics",
+            "Estimate scroll pace from track duration when synced timestamps aren't available",
+            parent=sync_card,
+        )
+        self._plain_scroll_cb.toggled.connect(self._on_plain_scroll_toggled)
+        sc.addWidget(self._plain_scroll_cb)
 
         dur_header = QHBoxLayout()
         dur_lbl = QLabel("Audio Capture Window", sync_card)
@@ -746,6 +755,10 @@ class SettingsPanel(QWidget):
         self._smtc_cb.setChecked(self._settings.auto_media_sync)
         self._smtc_cb.blockSignals(False)
 
+        self._plain_scroll_cb.blockSignals(True)
+        self._plain_scroll_cb.setChecked(self._settings.plain_auto_scroll)
+        self._plain_scroll_cb.blockSignals(False)
+
         self._rom_combo.blockSignals(True)
         rom_idx = self._rom_combo.findData(self._settings.romanization_mode)
         self._rom_combo.setCurrentIndex(rom_idx if rom_idx >= 0 else 0)
@@ -876,6 +889,10 @@ class SettingsPanel(QWidget):
 
     def _on_smtc_toggled(self, checked: bool) -> None:
         self._settings.auto_media_sync = bool(checked)
+        self.settings_changed.emit(self._settings.normalized())
+
+    def _on_plain_scroll_toggled(self, checked: bool) -> None:
+        self._settings.plain_auto_scroll = bool(checked)
         self.settings_changed.emit(self._settings.normalized())
 
     def _on_romanization_changed(self, _index: int) -> None:

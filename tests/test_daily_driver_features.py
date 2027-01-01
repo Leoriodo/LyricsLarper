@@ -842,3 +842,35 @@ class TestOptionalHotkeysAndGameProfiles:
         dual = [(0, 0, 2560, 1440), (2560, -665, 1440, 2560)]
         assert clamp_rect_to_screens(2026, 1300, 520, 128, dual) == (2026, 1300, 520, 128)
         assert clamp_rect_to_screens(2700, -400, 520, 128, dual) == (2700, -400, 520, 128)
+
+    def test_instrumental_title_edition_cleaning_and_plain_auto_scroll_setting(
+        self, tmp_path: Path
+    ) -> None:
+        from lyricslarper.lyrics import (
+            clean_track_title,
+            is_instrumental_title,
+            strip_instrumental_marker,
+        )
+
+        # Edition cleaning strips 12" / Remaster / Extended noise without breaking instrumental titles
+        assert clean_track_title('Gas Drawls (12" Version)') == "Gas Drawls"
+        assert clean_track_title("Go With the Flow (Raw Rhymes)") == "Go With the Flow"
+        assert clean_track_title("Dreams (2004 Remaster)") == "Dreams"
+        assert clean_track_title("Song - Extended Mix") == "Song"
+
+        # Instrumental detection catches explicit markers without false-positiving normal titles
+        assert is_instrumental_title('Gas Drawls (12" Instrumental Version)') is True
+        assert is_instrumental_title("Song [Off Vocal]") is True
+        assert is_instrumental_title("Track - Instrumental") is True
+        assert is_instrumental_title('Gas Drawls (12" Version)') is False
+        assert is_instrumental_title("Instrumental") is False
+
+        assert strip_instrumental_marker('Gas Drawls (12" Instrumental Version)') == "Gas Drawls"
+
+        # plain_auto_scroll persists cleanly (defaults True)
+        store = SettingsStore(path=tmp_path / "settings.json")
+        s = AppSettings()
+        assert s.plain_auto_scroll is True
+        s.plain_auto_scroll = False
+        store.save(s)
+        assert store.load().plain_auto_scroll is False

@@ -725,6 +725,9 @@ class LyricsWidget(QWidget):
         self._translated_lang: str = ""
         self._translation_target: str = "off"
         self._raw_plain_lyrics: str = ""
+        self._plain_lines: list[str] = []
+        self._plain_active_idx: int = -1
+        self._plain_auto_scroll: bool = True
         self._romanization_mode: str = "dual"
         self._line_widgets: list[LyricLineLabel] = []
         self._active_index: int = -2  # sentinel so first update always applies
@@ -820,17 +823,31 @@ class LyricsWidget(QWidget):
         plain_layout.setContentsMargins(12, 6, 12, 6)
         plain_layout.setSpacing(6)
 
-        plain_hint = QLabel("Unsynced lyrics — scroll manually", plain_page)
-        plain_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        plain_hint.setStyleSheet(
-            "color: rgba(186, 230, 253, 0.72); font-size: 11px; font-weight: 600;"
+        plain_bar = QHBoxLayout()
+        plain_bar.setContentsMargins(0, 0, 0, 0)
+        plain_bar.setSpacing(6)
+
+        self._plain_hint = QLabel("Unsynced lyrics • Estimated scroll", plain_page)
+        self._plain_hint.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._plain_hint.setStyleSheet(
+            "color: rgba(186, 230, 253, 0.78); font-size: 11px; font-weight: 600;"
         )
-        plain_layout.addWidget(plain_hint)
+        plain_bar.addWidget(self._plain_hint, 1)
+
+        self._plain_switch_btn = QPushButton("Switch Lyrics", plain_page)
+        self._plain_switch_btn.setObjectName("HistoryMiniBtn")
+        self._plain_switch_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._plain_switch_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._plain_switch_btn.setToolTip("Search for a synced version of these lyrics")
+        self._plain_switch_btn.clicked.connect(self.search_requested.emit)
+        plain_bar.addWidget(self._plain_switch_btn)
+        plain_layout.addLayout(plain_bar)
 
         self._plain_edit = QPlainTextEdit(plain_page)
         self._plain_edit.setObjectName("PlainLyricsView")
         self._plain_edit.setReadOnly(True)
         self._plain_edit.setFrameShape(QFrame.Shape.NoFrame)
+        self._plain_edit.verticalScrollBar().actionTriggered.connect(self._on_plain_manual_scroll)
         plain_layout.addWidget(self._plain_edit, 1)
         self._stack.addWidget(plain_page)
 
@@ -847,6 +864,23 @@ class LyricsWidget(QWidget):
     @property
     def has_synced_lyrics(self) -> bool:
         return bool(self._lines)
+
+    @property
+    def has_plain_lyrics(self) -> bool:
+        return self._stack.currentIndex() == self._PAGE_PLAIN and bool(self._plain_lines)
+
+    def _on_plain_manual_scroll(self, _action: int = 0) -> None:
+        self._manual_scroll_until = time.monotonic() + 4.5
+
+    def set_plain_auto_scroll(self, enabled: bool) -> None:
+        self._plain_auto_scroll = bool(enabled)
+        self._update_plain_hint_text()
+
+    def _update_plain_hint_text(self, has_duration: bool = True) -> None:
+        if self._plain_auto_scroll and has_duration:
+            self._plain_hint.setText("Unsynced lyrics • Estimated auto-scroll")
+        else:
+            self._plain_hint.setText("Unsynced lyrics • Scroll manually")
 
     def get_plain_text(self) -> str:
         """Return full lyrics text (respecting active pronunciation mode) for clipboard copying."""
@@ -1039,6 +1073,7 @@ class LyricsWidget(QWidget):
                     out.append(f"  {rom}")
             display = "\n".join(out)
         self._plain_edit.setPlainText(display)
+        self._plain_lines = [ln.strip() for ln in display.splitlines() if ln.strip()]
 
     def set_lyrics(self, result: LyricsResult) -> None:
         self._clear_synced_widgets()
@@ -1048,6 +1083,8 @@ class LyricsWidget(QWidget):
         self._translated_lines = []
         self._translated_lang = ""
         self._raw_plain_lyrics = ""
+        self._plain_lines = []
+        self._plain_active_idx = -1
         self._active_index = -2
         self._manual_scroll_until = 0.0
 
@@ -1105,17 +1142,22 @@ class LyricsWidget(QWidget):
             return
 
         if result.instrumental:
-            self.show_message("Instrumental Track", "No vocal lyrics for this song.")
+            self.show_message(
+                "Instrumental Track",
+                "No vocal lyrics for this version. Click Switch Lyrics if you want to load a vocal release.",
+                show_search=True,
+            )
             return
 
         if result.plain_lyrics.strip():
             self._raw_plain_lyrics = result.plain_lyrics.strip()
             self._render_plain_lyrics()
+            self._update_plain_hint_text(has_duration=bool(result.duration_sec))
             self._plain_edit.verticalScrollBar().setValue(0)
+            self._plain_active_idx = 0 if self._plain_lines else -1
             self._stack.setCurrentIndex(self._PAGE_PLAIN)
-            first_lines = [ln.strip() for ln in self._plain_edit.toPlainText().splitlines() if ln.strip()]
-            first = first_lines[0] if first_lines else "Unsynced lyrics loaded"
-            second = first_lines[1] if len(first_lines) > 1 else ""
+            first = self._plain_lines[0] if self._plain_lines else "Unsynced lyrics loaded"
+            second = self._plain_lines[1] if len(self._plain_lines) > 1 else ""
             self.active_lines_changed.emit(first, second)
             return
 
@@ -1185,9 +1227,49 @@ class LyricsWidget(QWidget):
             return self._romanized_lines[idx]
         return self._lines[idx].text or "♪"
 
+    def update_plain_progress(
+        self,
+        current_time: float,
+        duration_sec: Optional[float],
+    ) -> bool:
+        """Gently pace plain (unsynced) lyrics by track progress when enabled.
+
+        Returns True when the estimated overlay lines changed.
+        """
+        if not self.has_plain_lyrics or not self._plain_auto_scroll:
+            return False
+        if duration_sec is None or duration_sec < 10.0:
+            self._update_plain_hint_text(has_duration=False)
+            return False
+
+        self._update_plain_hint_text(has_duration=True)
+        span = max(1.0, float(duration_sec) - 10.0)
+        frac = max(0.0, min(1.0, (float(current_time) - 4.0) / span))
+
+        sb = self._plain_edit.verticalScrollBar()
+        if sb.maximum() > 0 and time.monotonic() >= self._manual_scroll_until:
+            target_val = int(round(frac * sb.maximum()))
+            if abs(target_val - sb.value()) >= 2:
+                sb.setValue(target_val)
+
+        n = len(self._plain_lines)
+        est_idx = min(n - 1, max(0, int(frac * n)))
+        if est_idx != self._plain_active_idx:
+            self._plain_active_idx = est_idx
+            cur = self._plain_lines[est_idx]
+            nxt = self._plain_lines[est_idx + 1] if est_idx + 1 < n else ""
+            self.active_lines_changed.emit(cur, nxt)
+            return True
+        return False
+
     def get_overlay_lines(self) -> tuple[str, str]:
         """Return (current_line, next_line) for the compact 2-line gaming Overlay Mode."""
         if not self._lines:
+            if self._plain_lines:
+                idx = max(0, min(len(self._plain_lines) - 1, self._plain_active_idx))
+                cur = self._plain_lines[idx]
+                nxt = self._plain_lines[idx + 1] if idx + 1 < len(self._plain_lines) else ""
+                return (cur, nxt)
             return ("", "")
         if self._active_index < 0:
             first = self._overlay_line_at(0)

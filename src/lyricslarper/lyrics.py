@@ -32,12 +32,22 @@ _ENHANCED_WORD_RE = re.compile(r"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>")
 # Matches LRC global offset metadata tag, e.g. [offset:+500] or [offset:-250]
 _OFFSET_TAG_RE = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 
-# Title/artist noise patterns commonly appended by Shazam that break strict LRCLIB /api/get lookups
+# Matches explicit instrumental / karaoke / off-vocal markers in track titles
+_INSTRUMENTAL_TITLE_RE = re.compile(
+    r"(?:[\(\[]\s*(?:[^)\]]*\b)?(?:instrumental|off\s*vocal|karaoke\s*version|beat\s*version)\b[^\)\]]*[\)\]]|"
+    r"\s*[-–—]\s*(?:[^-–—]*\b)?(?:instrumental|off\s*vocal)(?:\s+version|\s+mix)?\s*$)",
+    re.IGNORECASE,
+)
+
+# Title/artist noise patterns commonly appended by Shazam/SMTC that break strict LRCLIB /api/get lookups
 _BRACKET_NOISE_RE = re.compile(
     r"\s*[\(\[]"
     r"(?:feat\.?|ft\.?|featuring|with\s+[^)\]]+|"
     r"\d{4}\s*remaster(?:ed)?|remaster(?:ed)?(?:\s*\d{4})?|"
     r"radio\s*edit|single\s*version|album\s*version|original\s*mix|"
+    r"12[\"\u2033']?\s*(?:inch\s*)?version|7[\"\u2033']?\s*(?:inch\s*)?version|"
+    r"extended(?:\s*(?:version|mix))?|raw\s*rhymes|demo(?:\s*version)?|"
+    r"anniversary(?:\s*edition)?|special\s*edition|expanded(?:\s*edition)?|"
     r"acoustic(?:\s*version)?|live(?:\s*version)?|cover(?:\s*version)?|"
     r"piano\s*version|stripped|unplugged|karaoke|tribute|"
     r"official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|"
@@ -47,11 +57,25 @@ _BRACKET_NOISE_RE = re.compile(
 )
 _DASH_SUFFIX_NOISE_RE = re.compile(
     r"\s*[-–—]\s*(?:\d{4}\s*remaster(?:ed)?|remaster(?:ed)?(?:\s*\d{4})?|"
-    r"radio\s*edit|single\s*version|album\s*version|acoustic(?:\s*version)?|"
-    r"live(?:\s*version)?|cover|stripped|bonus\s*track|deluxe.*|from\s+\".*\")$",
+    r"radio\s*edit|single\s*version|album\s*version|"
+    r"12[\"\u2033']?\s*(?:inch\s*)?version|7[\"\u2033']?\s*(?:inch\s*)?version|"
+    r"extended(?:\s*(?:version|mix))?|anniversary.*|special\s*edition|"
+    r"acoustic(?:\s*version)?|live(?:\s*version)?|cover|stripped|"
+    r"bonus\s*track|deluxe.*|from\s+\".*\")$",
     re.IGNORECASE,
 )
 _INLINE_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+.+$", re.IGNORECASE)
+
+
+def is_instrumental_title(title: str) -> bool:
+    """Return True when the track title explicitly denotes an instrumental/off-vocal version."""
+    return bool(_INSTRUMENTAL_TITLE_RE.search((title or "").strip()))
+
+
+def strip_instrumental_marker(title: str) -> str:
+    """Remove explicit instrumental suffix for manual lyrics-picker searches."""
+    cleaned = _INSTRUMENTAL_TITLE_RE.sub("", (title or "").strip()).strip()
+    return clean_track_title(cleaned) or clean_track_title(title)
 
 
 def clean_track_title(title: str) -> str:
@@ -601,10 +625,37 @@ class LyricsFetcher:
         artist: str = "",
         limit: int = 12,
     ) -> list[LyricsCandidate]:
-        """Search LRCLIB and return selectable candidates (synced results prioritized)."""
-        query = f"{artist} {title}".strip()
-        if not query:
+        """Search LRCLIB and return selectable candidates (synced results prioritized).
+
+        Also searches the cleaned base title (e.g. stripping '(12" Version)' / '(2021 Remaster)')
+        when the raw query returns no synced matches so users can pick synced album timings in 1 click.
+        """
+        raw_query = f"{artist} {title}".strip()
+        if not raw_query:
             return []
+
+        base_title = strip_instrumental_marker(title) if title else ""
+        base_artist = clean_artist_name(artist) if artist else ""
+        clean_query = f"{base_artist} {base_title}".strip()
+
+        raw_items: list[dict[str, Any]] = []
+        seen_ids: set[Any] = set()
+
+        def _append_items(items: Any) -> None:
+            if not isinstance(items, list):
+                return
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("id") or (
+                    str(item.get("trackName") or "").lower(),
+                    str(item.get("artistName") or "").lower(),
+                    item.get("duration"),
+                )
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                raw_items.append(item)
 
         try:
             with httpx.Client(
@@ -613,20 +664,23 @@ class LyricsFetcher:
                 timeout=self.timeout,
                 follow_redirects=True,
             ) as client:
-                resp = client.get("/search", params={"q": query})
-                if resp.status_code != 200:
-                    return []
-                items = resp.json()
-                if not isinstance(items, list):
-                    return []
+                resp = client.get("/search", params={"q": raw_query})
+                if resp.status_code == 200:
+                    _append_items(resp.json())
+
+                has_synced = any((it.get("syncedLyrics") or "").strip() for it in raw_items)
+                if clean_query and clean_query.lower() != raw_query.lower() and (
+                    not has_synced or len(raw_items) < 4
+                ):
+                    resp2 = client.get("/search", params={"q": clean_query})
+                    if resp2.status_code == 200:
+                        _append_items(resp2.json())
         except Exception as exc:
             logger.warning("LRCLIB candidate search failed: %s", exc)
             return []
 
         candidates: list[LyricsCandidate] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
+        for item in raw_items:
             res = extract_lyrics_from_lrclib_payload(item)
             if not res.has_lyrics and not res.instrumental:
                 continue
@@ -650,11 +704,26 @@ class LyricsFetcher:
 
         cleaned_title = clean_track_title(track.title)
         cleaned_artist = clean_artist_name(track.artist)
+        is_inst_track = is_instrumental_title(track.title)
         # Normalize Spanish/Portuguese collab separator ("Bizarrap y Milo j" -> "Bizarrap & Milo j")
         amp_artist = re.sub(r"\s+y\s+", " & ", cleaned_artist, flags=re.IGNORECASE)
         lead_artist = re.split(r"\s*(?:&|\by\b)\s*", cleaned_artist, maxsplit=1, flags=re.IGNORECASE)[0].strip()
         plain_fallback: Optional[LyricsResult] = None
         short_synced_fallback: Optional[LyricsResult] = None
+
+        def _finalize_plain(res: Optional[LyricsResult]) -> Optional[LyricsResult]:
+            if res is None:
+                return None
+            # LRCLIB sometimes has plain vocal lyrics erroneously attached to instrumental tracks
+            if is_inst_track and not res.is_synced:
+                return LyricsResult(
+                    synced_lines=[],
+                    plain_lyrics=res.plain_lyrics,
+                    source=res.source,
+                    instrumental=True,
+                    duration_sec=res.duration_sec,
+                )
+            return res
 
         owns_client = self._shared_lrclib_client is None
         client = (
@@ -733,6 +802,8 @@ class LyricsFetcher:
                                 return result
                         if result.has_lyrics and plain_fallback is None:
                             plain_fallback = result
+                            if is_inst_track:
+                                return _finalize_plain(plain_fallback)
 
             # 2. Structured search via /api/search (deduplicated cleaned, '&', lead-artist & raw pairs)
             search_pairs: list[tuple[str, str]] = []
@@ -781,9 +852,9 @@ class LyricsFetcher:
                             if track.duration_sec is None and isinstance(best.get("duration"), (int, float)):
                                 track.duration_sec = float(best["duration"])
                             if result.is_synced or not plain_fallback:
-                                return result
+                                return _finalize_plain(result) if not result.is_synced else result
 
-            return plain_fallback
+            return _finalize_plain(plain_fallback)
 
         except Exception as exc:
             logger.warning("LRCLIB lookup failed: %s", exc)

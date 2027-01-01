@@ -87,7 +87,13 @@ from ..demo import build_demo_track
 from ..game_profiles import GameOverlayWatcher, derive_app_display_name, match_game_profile
 from ..history import HistoryEntry, HistoryStore
 from ..hotkey import GlobalHotkeyBridge
-from ..lyrics import LyricsCandidate, LyricsFetcher, build_music_search_urls
+from ..lyrics import (
+    LyricsCandidate,
+    LyricsFetcher,
+    build_music_search_urls,
+    is_instrumental_title,
+    strip_instrumental_marker,
+)
 from ..media_sync import (
     SmtcSessionInfo,
     WindowsMediaObserver,
@@ -937,6 +943,60 @@ class TranslateLyricsWorker(QThread):
         self.translated_ready.emit(self._target_lang, translated)
 
 
+class SyncedUpgradeWorker(QThread):
+    """Quietly checks syncedlyrics in the background to upgrade plain lyrics to synced karaoke."""
+
+    upgraded_ready = Signal(str, str, object)  # (title, artist, LyricsResult)
+
+    def __init__(
+        self,
+        track: TrackInfo,
+        translation_target: str = "off",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._track = TrackInfo(
+            title=track.title,
+            artist=track.artist,
+            album=track.album,
+            duration_sec=track.duration_sec,
+            provider=track.provider,
+        )
+        self._translation_target = translation_target or "off"
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        try:
+            fetcher = LyricsFetcher()
+            extra = fetcher._fetch_from_syncedlyrics(self._track)
+        except Exception as exc:
+            logger.debug("Background synced upgrade failed: %s", exc)
+            return
+        if self._cancel_event.is_set() or extra is None or not extra.is_synced:
+            return
+        precompute_romanization(extra)
+        precompute_translation(extra, self._translation_target)
+        if self._cancel_event.is_set():
+            return
+        try:
+            from ..lyrics import get_shared_lyrics_cache
+
+            get_shared_lyrics_cache().put(
+                self._track.title,
+                self._track.artist,
+                extra,
+                duration_sec=extra.duration_sec or self._track.duration_sec,
+            )
+        except Exception:
+            pass
+        self.upgraded_ready.emit(self._track.title, self._track.artist, extra)
+
+
 class SmtcResolveWorker(QThread):
     """Zero-Shazam instant track & synced-lyrics resolver powered by Windows SMTC metadata.
 
@@ -1220,6 +1280,7 @@ class MainWindow(QWidget):
         self._smtc_fallback_pending: bool = False
         self._history_worker: Optional[HistoryLyricsWorker] = None
         self._translate_worker: Optional[TranslateLyricsWorker] = None
+        self._upgrade_worker: Optional[SyncedUpgradeWorker] = None
         self._current_track: Optional[TrackInfo] = None
         self._capture_started_at: float = 0.0
         self._user_nudge_sec: float = 0.0
@@ -1616,6 +1677,7 @@ class MainWindow(QWidget):
         self._lyrics_widget = LyricsWidget(self._content_stack)
         self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
         self._lyrics_widget.set_translation_target(self._settings.translation_target)
+        self._lyrics_widget.set_plain_auto_scroll(self._settings.plain_auto_scroll)
         self._lyrics_widget.set_message_icon(render_app_badge_pixmap(84, listening=False, radius=20))
         self._lyrics_widget.line_clicked.connect(self._on_lyric_line_clicked)
         self._lyrics_widget.active_lines_changed.connect(self._on_overlay_lines_changed)
@@ -1678,6 +1740,17 @@ class MainWindow(QWidget):
         self._timer_label = QLabel("0:00", dock)
         self._timer_label.setObjectName("TimerLabel")
         footer_row.addWidget(self._timer_label)
+
+        self._unsynced_badge_btn = QPushButton("Unsynced", dock)
+        self._unsynced_badge_btn.setObjectName("HistoryMiniBtn")
+        self._unsynced_badge_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._unsynced_badge_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._unsynced_badge_btn.setToolTip(
+            "No synced timestamps for this version — click to switch lyrics"
+        )
+        self._unsynced_badge_btn.setVisible(False)
+        self._unsynced_badge_btn.clicked.connect(self.open_lyrics_picker)
+        footer_row.addWidget(self._unsynced_badge_btn)
 
         self._status_label = ElidedLabel(self._hotkey_pretty, dock)
         self._status_label.setObjectName("StatusLabel")
@@ -2628,7 +2701,7 @@ class MainWindow(QWidget):
                 self._move_overlay_to(target_pos[0], target_pos[1])
 
             # Sync active/next lines (or current placeholder) and ensure timer & repaint are live
-            if self._lyrics_widget.has_synced_lyrics:
+            if self._lyrics_widget.has_synced_lyrics or self._lyrics_widget.has_plain_lyrics:
                 cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
                 self._on_overlay_lines_changed(cur_line, nxt_line)
                 if self._current_track is not None and not self._is_paused:
@@ -2997,6 +3070,9 @@ class MainWindow(QWidget):
         if hasattr(self, "_settings_panel"):
             self._settings_panel.sync_runtime_settings(self._settings, rebuild_profiles=False)
         self._lyrics_widget.set_romanization_mode(self._settings.romanization_mode)
+        self._lyrics_widget.set_plain_auto_scroll(self._settings.plain_auto_scroll)
+        if self._lyrics_widget.has_plain_lyrics:
+            self._update_unsynced_badge_for_current_mode()
         if self._lyrics_widget.set_translation_target(self._settings.translation_target):
             self._start_live_translation(self._settings.translation_target)
         if self._overlay_mode and self._lyrics_widget.has_synced_lyrics:
@@ -3121,6 +3197,9 @@ class MainWindow(QWidget):
             self._history_worker.wait(1500)
         if self._translate_worker is not None and self._translate_worker.isRunning():
             self._translate_worker.wait(1000)
+        if self._upgrade_worker is not None and self._upgrade_worker.isRunning():
+            self._upgrade_worker.request_cancel()
+            self._upgrade_worker.wait(1000)
         if hasattr(self, "_lyrics_picker_panel"):
             self._lyrics_picker_panel.shutdown()
         if hasattr(self, "_settings_panel"):
@@ -3169,7 +3248,13 @@ class MainWindow(QWidget):
         self._update_transparent_chrome(hovered=self.underMouse())
 
     def open_lyrics_picker(self) -> None:
-        query = self._current_track.display_name if self._current_track else ""
+        query = ""
+        if self._current_track is not None:
+            if not self._lyrics_widget.has_synced_lyrics:
+                base_title = strip_instrumental_marker(self._current_track.title)
+                query = f"{self._current_track.artist} {base_title}".strip()
+            else:
+                query = self._current_track.display_name
         self.set_active_view(self._VIEW_LYRICS_PICKER)
         self._lyrics_picker_panel.open_for_query(query)
 
@@ -3224,6 +3309,7 @@ class MainWindow(QWidget):
             self._current_track.duration_sec = candidate.duration_sec
 
         self._lyrics_widget.set_lyrics(candidate.result)
+        self._update_unsynced_badge(candidate.result)
         if self._lyrics_widget.set_translation_target(self._settings.translation_target):
             self._start_live_translation(self._settings.translation_target)
         self._act_copy_lyrics.setEnabled(candidate.result.has_lyrics)
@@ -3736,8 +3822,98 @@ class MainWindow(QWidget):
         if self._theme_config.dynamic_cover_tint:
             self._animate_ambient_to(c1, c2)
 
-    def _on_lyrics_loaded(self, result: LyricsResult) -> None:
+    def _update_unsynced_badge(self, result: Optional[LyricsResult]) -> None:
+        if not hasattr(self, "_unsynced_badge_btn"):
+            return
+        if result is None or result.is_synced:
+            self._unsynced_badge_btn.setVisible(False)
+            return
+        if result.instrumental:
+            self._unsynced_badge_btn.setText("Instrumental ▾")
+            self._unsynced_badge_btn.setToolTip(
+                "Instrumental track — click to search for a vocal version"
+            )
+            self._unsynced_badge_btn.setVisible(True)
+            return
+        if result.has_lyrics:
+            has_dur = bool(
+                (self._current_track and self._current_track.duration_sec)
+                or result.duration_sec
+            )
+            if self._settings.plain_auto_scroll and has_dur:
+                self._unsynced_badge_btn.setText("Est. Sync ▾")
+                self._unsynced_badge_btn.setToolTip(
+                    "Unsynced lyrics with estimated auto-scroll — click to switch to a synced version"
+                )
+            else:
+                self._unsynced_badge_btn.setText("Unsynced ▾")
+                self._unsynced_badge_btn.setToolTip(
+                    "No synced timestamps on LRCLIB — click to switch lyrics version"
+                )
+            self._unsynced_badge_btn.setVisible(True)
+            return
+        self._unsynced_badge_btn.setVisible(False)
+
+    def _update_unsynced_badge_for_current_mode(self) -> None:
+        if not hasattr(self, "_unsynced_badge_btn"):
+            return
+        if self._lyrics_widget.has_plain_lyrics:
+            has_dur = bool(self._current_track and self._current_track.duration_sec)
+            self._unsynced_badge_btn.setText(
+                "Est. Sync ▾" if (self._settings.plain_auto_scroll and has_dur) else "Unsynced ▾"
+            )
+            self._unsynced_badge_btn.setVisible(True)
+
+    def _start_synced_upgrade(self, track: TrackInfo) -> None:
+        if self._quitting or self._demo_mode or is_instrumental_title(track.title):
+            return
+        if self._upgrade_worker is not None and self._upgrade_worker.isRunning():
+            self._upgrade_worker.request_cancel()
+        worker = SyncedUpgradeWorker(
+            track,
+            translation_target=self._settings.translation_target,
+            parent=self,
+        )
+        worker.upgraded_ready.connect(self._on_lyrics_upgraded_to_synced)
+        worker.finished.connect(
+            lambda w=worker: setattr(self, "_upgrade_worker", None)
+            if self._upgrade_worker is w
+            else None
+        )
+        self._upgrade_worker = worker
+        worker.start()
+
+    def _on_lyrics_upgraded_to_synced(
+        self,
+        title: str,
+        artist: str,
+        upgraded: LyricsResult,
+    ) -> None:
+        if (
+            self._quitting
+            or self._current_track is None
+            or self._lyrics_widget.has_synced_lyrics
+            or not upgraded.is_synced
+        ):
+            return
+        if (
+            self._current_track.title.strip().lower() != title.strip().lower()
+            or self._current_track.artist.strip().lower() != artist.strip().lower()
+        ):
+            return
+        logger.info(
+            "Background syncedlyrics upgrade succeeded for %s",
+            self._current_track.display_name,
+        )
+        self._on_lyrics_loaded(upgraded, allow_bg_upgrade=False)
+
+    def _on_lyrics_loaded(
+        self,
+        result: LyricsResult,
+        allow_bg_upgrade: bool = True,
+    ) -> None:
         self._lyrics_widget.set_lyrics(result)
+        self._update_unsynced_badge(result)
         self._act_copy_lyrics.setEnabled(result.has_lyrics)
         provider = (self._current_track.provider or "").strip() if self._current_track else ""
         suffix = f" • {provider}" if provider else ""
@@ -3748,8 +3924,15 @@ class MainWindow(QWidget):
         elif result.instrumental:
             self._set_status(f"Instrumental{suffix}")
         elif result.has_lyrics:
-            src = f"Plain • {result.source}{suffix}" if result.source else f"Plain{suffix}"
+            has_dur = bool(
+                (self._current_track and self._current_track.duration_sec)
+                or result.duration_sec
+            )
+            mode_tag = "Est. Sync" if (self._settings.plain_auto_scroll and has_dur) else "Plain"
+            src = f"{mode_tag} • {result.source}{suffix}" if result.source else f"{mode_tag}{suffix}"
             self._set_status(src)
+            if allow_bg_upgrade and self._current_track is not None:
+                self._start_synced_upgrade(self._current_track)
         else:
             self._set_status(f"No lyrics{suffix}")
 
@@ -3770,7 +3953,7 @@ class MainWindow(QWidget):
         if self._identify_lock.locked():
             self._identify_lock.release()
         if hasattr(self, "_settings_panel"):
-            self._settings_panel.set_settings(self._settings)
+            self._settings_panel.sync_runtime_settings(self._settings)
 
     def _on_model_download_progress(self, frac: float, dl_mb: float, tot_mb: float) -> None:
         if frac < 0.0:
@@ -4343,7 +4526,14 @@ class MainWindow(QWidget):
             if ts != self._last_timer_text:
                 self._last_timer_text = ts
                 self._timer_label.setText(ts)
-        self._lyrics_widget.update_time(current_time)
+        if self._lyrics_widget.has_synced_lyrics:
+            self._lyrics_widget.update_time(current_time)
+            plain_changed = False
+        else:
+            plain_changed = self._lyrics_widget.update_plain_progress(
+                current_time,
+                self._current_track.duration_sec,
+            )
 
         # Belt-and-suspenders: keep Overlay canvas locked to active lyrics & karaoke sweep
         overlay_text_changed = False
@@ -4354,6 +4544,10 @@ class MainWindow(QWidget):
             overlay_sweep_changed = self._overlay_canvas.set_karaoke_progress(
                 self._lyrics_widget.active_line_progress
             )
+        elif self._overlay_mode and plain_changed:
+            cur_line, nxt_line = self._lyrics_widget.get_overlay_lines()
+            overlay_text_changed = self._overlay_canvas.set_lines(cur_line, nxt_line)
+            self._overlay_canvas.set_karaoke_progress(0.0)
 
         # Update slim bottom progress bar in Compact Overlay Mode (skip repaints when hidden)
         if self._overlay_mode:
