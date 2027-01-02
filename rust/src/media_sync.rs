@@ -1,4 +1,4 @@
-//! Decides when Windows media playback (play, pause, seek, skip) should move the lyrics.
+/*! Decides when Windows media playback (play, pause, seek, skip) moves the lyrics. */
 
 use crate::lyrics::{clean_artist_name, clean_track_title};
 use crate::models::{round_to, TrackInfo};
@@ -10,17 +10,17 @@ use std::sync::LazyLock;
 
 static BADGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[(\[]\d+[)\]]\s*").unwrap());
 
-/// Browser tabs prefix titles with a notification count such as "(1) ".
+/** Removes the notification count that browser tabs put before a title, such as "(1) ". */
 fn norm_title(title: &str) -> String {
     normalize_media(&BADGE.replace(title, ""))
 }
 
-/// Without spaces, so "M.A.I" and "MAI" are the same.
+/** Removes spaces, so "M.A.I" and "MAI" are the same. */
 fn squash(normal: &str) -> String {
     normal.replace(' ', "")
 }
 
-/// Names a browser may give as the artist when it knows none.
+/** The names a browser may give as the artist when it knows none. */
 const NOT_ARTISTS: &[&str] = &[
     "youtube", "youtube music", "chrome", "google chrome", "helium", "microsoft edge", "edge",
     "firefox", "brave", "opera", "opera gx", "vimeo", "twitch", "soundcloud",
@@ -37,7 +37,7 @@ impl MediaId {
         Self { title: title.into(), artist: artist.into() }
     }
 
-    /// Same track, tolerating players that fill in the artist late.
+    /** Returns whether both name the same track. Accepts players that fill in the artist late. */
     pub fn same_as(&self, other: &MediaId) -> bool {
         let (ta, tb) = (norm_title(&self.title), norm_title(&other.title));
         let (aa, ab) = (normalize_media(&self.artist), normalize_media(&other.artist));
@@ -46,7 +46,7 @@ impl MediaId {
             && (aa.is_empty() || ab.is_empty() || squash(&aa) == squash(&ab))
     }
 
-    /// Whether this media session is playing `track`, so unrelated videos are ignored.
+    /** Returns whether this session is playing `track`, so unrelated videos are ignored. */
     pub fn matches(&self, track: &TrackInfo) -> bool {
         let media_title = norm_title(&self.title);
         let combined = format!("{media_title} {}", normalize_media(&self.artist));
@@ -62,7 +62,7 @@ impl MediaId {
         if !title_matches {
             return false;
         }
-        // Short or one-word titles turn up in unrelated videos, so the artist must match too.
+        // short or one-word titles turn up in unrelated videos, so the artist must match too
         if title.len() < 6 || !title.contains(' ') {
             let artist = normalize_media(&clean_artist_name(&track.artist));
             let mut words = artist.split(' ').filter(|w| w.len() >= 3).peekable();
@@ -71,8 +71,10 @@ impl MediaId {
         true
     }
 
-    /// Whether this session names the track's artist. A weaker sign than `matches`, for uploads
-    /// with another title, such as a whole album.
+    /**
+     * Returns whether this session names the track's artist. This is a weaker sign than `matches`,
+     * for uploads such as a whole album.
+     */
     pub fn names_artist(&self, track: &TrackInfo) -> bool {
         let artist = normalize_media(&clean_artist_name(&track.artist));
         let text = format!(" {} {} ", norm_title(&self.title), normalize_media(&self.artist));
@@ -80,15 +82,19 @@ impl MediaId {
     }
 }
 
-/// Whether the player certainly names a studio recording: music services give an album, and
-/// YouTube marks the songs it gets from record labels with "- Topic".
+/**
+ * Returns whether the player certainly names a studio recording. Music services give an album, and
+ * YouTube marks songs from record labels with "- Topic".
+ */
 pub fn is_official(media: &MediaId, album: &str) -> bool {
     !media.artist.trim().is_empty()
         && (!album.trim().is_empty() || media.artist.trim().to_lowercase().ends_with("- topic"))
 }
 
-/// Work out title and artist from what a player reports. Video sites put
-/// "Artist - Title (Official Video)" in the title and the channel name in the artist.
+/**
+ * Works out title and artist from what a player reports. Video sites put "Artist - Title (Official
+ * Video)" in the title and the channel name in the artist.
+ */
 pub fn track_from_media(media: &MediaId, album: &str) -> Option<TrackInfo> {
     static CHANNEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\s*(?:-\s*topic|vevo|official|music)\s*$").unwrap());
@@ -104,7 +110,7 @@ pub fn track_from_media(media: &MediaId, album: &str) -> Option<TrackInfo> {
     let squash = |s: &str| squash(&normalize_media(s));
     let mut parts = title.splitn(2, " - ");
     let (left, right) = (parts.next().unwrap_or("").trim(), parts.next().unwrap_or("").trim());
-    // A dash can also be part of the title, such as "Song - Remastered 2011".
+    // a dash can also be part of the title, such as "Song - Remastered 2011"
     let suffix_only = clean_track_title(&title) == left;
     let (title, artist) = if right.is_empty() || suffix_only {
         (title.as_str(), if name.is_empty() { channel } else { &name })
@@ -122,8 +128,10 @@ pub fn track_from_media(media: &MediaId, album: &str) -> Option<TrackInfo> {
     })
 }
 
-/// Live position from a media timeline. `age` is seconds since the player last reported it.
-/// None when the player gives no usable timeline.
+/**
+ * Returns the live position. `age` is the seconds since the player last reported it. Returns None
+ * when the player gives no usable timeline.
+ */
 pub fn live_position(position: f64, end: f64, age: Option<f64>, playing: bool) -> Option<f64> {
     if end <= 0.0 && position <= 0.0 {
         return None;
@@ -135,11 +143,13 @@ pub fn live_position(position: f64, end: f64, age: Option<f64>, playing: bool) -
     Some(if end > 0.0 { pos.min(end) } else { pos })
 }
 
-/// Signed jump in seconds when the user seeks, or None for normal playback.
-/// A relative jump keeps video intros and manual nudges intact.
+/**
+ * Returns the signed jump in seconds when the user seeks, or None for normal playback. A relative
+ * jump keeps video intros and manual nudges intact.
+ */
 pub fn seek_delta(prev: f64, cur: f64, dt: f64, was_playing: bool, playing: bool) -> Option<f64> {
     let dt = dt.max(0.0);
-    // Back to the start, even from the first seconds.
+    // catches a return to the start, even from the first seconds
     if cur <= 0.6 && prev >= 1.4 {
         return Some(round_to(cur - prev, 2));
     }
@@ -155,12 +165,12 @@ pub fn seek_delta(prev: f64, cur: f64, dt: f64, was_playing: bool, playing: bool
     (delta.abs() >= 2.0).then(|| round_to(delta, 2))
 }
 
-/// What the app should do after a media event.
+/** Tells the app what to do after a media event. */
 #[derive(Debug, PartialEq)]
 pub enum Action {
     None,
     SetPaused(bool),
-    /// A skip: cancel any running identification and pause the old lyrics.
+    /** Cancels any running identification and pauses the old lyrics. */
     Skipped { status: &'static str },
     Status(&'static str),
     Identify,
@@ -174,8 +184,10 @@ const BROWSERS: &[&str] = &[
     "chromium", "librewolf", "waterfox", "thorium",
 ];
 
-/// Whether a player session belongs to a program such as "chrome.exe". Chromium browsers share
-/// that file name, and Firefox names its sessions with a code of 16 hex digits.
+/**
+ * Returns whether a session belongs to a program such as "chrome.exe". Chromium browsers share
+ * that file name, and Firefox names its sessions with 16 hex digits.
+ */
 fn belongs(session: &str, process: &str) -> bool {
     let (session, name) = (session.to_lowercase(), stem(process).to_lowercase());
     if name.is_empty() {
@@ -188,8 +200,10 @@ fn belongs(session: &str, process: &str) -> bool {
     session.contains(&name) || (browser(&name) && browser(&session))
 }
 
-/// The player that can say which song is being listened to: the one that just skipped, or else
-/// the only one playing. With several playing, only listening can tell which one is meant.
+/**
+ * Returns the player that can name the song being listened to. This is the one that just skipped,
+ * or the only one playing. Returns None when several play.
+ */
 pub fn player_to_ask<'a>(
     sessions: &'a [Session],
     skipped: Option<&str>,
@@ -210,7 +224,7 @@ pub fn player_to_ask<'a>(
         .filter(|s| s.position.is_some() && s.duration >= 45.0)
 }
 
-/// The song on screen, and the player it is tied to.
+/** Holds the song on screen and the player it is tied to. */
 #[derive(Default, Clone, Copy)]
 pub struct Active<'a> {
     pub track: Option<&'a TrackInfo>,
@@ -229,19 +243,21 @@ impl Active<'_> {
     }
 }
 
-/// How long to wait after a skip. It absorbs quick repeated skips, and gives the player time
-/// to report the new song's position.
+/**
+ * The wait after a skip, in seconds. It absorbs quick repeated skips and lets the player report
+ * the new position.
+ */
 const AFTER_SKIP: f64 = 0.55;
 
-/// Tracks skips so quick A -> B -> C presses cause one identification.
+/** Tracks skips, so quick A -> B -> C presses cause one identification. */
 #[derive(Default)]
 pub struct SkipTracker {
     pub pending: Option<MediaId>,
-    /// The player that skipped.
+    /** The player that skipped. */
     pub app: Option<String>,
     waiting_play: bool,
     retries: u32,
-    /// Monotonic time at which to identify the new song.
+    /** The monotonic time at which to identify the new song. */
     pub due: Option<f64>,
 }
 
@@ -250,7 +266,7 @@ impl SkipTracker {
         *self = Self::default();
     }
 
-    /// Look at what this player is playing after `delay` seconds.
+    /** Schedules a look at what this player is playing. */
     pub fn look_at(&mut self, app: &str, media: &MediaId, due: f64) {
         *self = Self {
             pending: Some(media.clone()),
@@ -323,7 +339,10 @@ impl SkipTracker {
         Action::Skipped { status: if playing { SPOTTING } else { SKIPPED_PAUSED } }
     }
 
-    /// Call regularly. Returns `Identify` once the delay has passed and no worker is running.
+    /**
+     * Returns `Identify` once the delay has passed and no worker is running. Must be called
+     * regularly.
+     */
     pub fn poll(&mut self, settings: &AppSettings, worker_running: bool, now: f64) -> Action {
         if !self.due.is_some_and(|d| now >= d) {
             return Action::None;
@@ -491,7 +510,7 @@ mod tests {
         s.on_track_changed("P", [&c, &b], true, on(&t), &cfg, 10.4);
         assert_eq!((s.pending.clone(), s.app.as_deref()), (Some(c), Some("P")));
         assert_eq!(s.poll(&cfg, false, 10.7), Action::None);
-        assert_eq!(s.poll(&cfg, true, 11.0), Action::None); // old worker still stopping
+        assert_eq!(s.poll(&cfg, true, 11.0), Action::None); // the old worker is still stopping
         assert_eq!(s.poll(&cfg, false, 11.3), Action::Identify);
         assert_eq!(s.poll(&cfg, false, 11.4), Action::None);
     }

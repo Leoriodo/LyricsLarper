@@ -1,4 +1,4 @@
-//! System-wide hotkeys through RegisterHotKey, on their own thread.
+/*! Registers system-wide hotkeys on a thread of their own. */
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -21,17 +21,17 @@ const NAMED: &[(&str, u32)] = &[
     ("media_play_pause", 0xB3),
 ];
 
-/// Punctuation keys on a US layout.
+/** The punctuation keys of a US layout. */
 const SYMBOLS: &[(char, u32)] = &[
     (';', 0xBA), ('=', 0xBB), (',', 0xBC), ('-', 0xBD), ('.', 0xBE), ('/', 0xBF), ('`', 0xC0),
     ('[', 0xDB), ('\\', 0xDC), (']', 0xDD), ('\'', 0xDE),
 ];
 
-/// Read a hotkey written like `<ctrl>+<alt>+s` or `ctrl+alt+s`.
+/** Reads a hotkey written like `<ctrl>+<alt>+s` or `ctrl+alt+s`. */
 pub fn parse(text: &str) -> Result<Combo, String> {
     let (mut modifiers, mut key) = (0, None);
     let text = text.trim().to_lowercase();
-    // A final "+" is the plus key itself, on the same key as "=".
+    // a final "+" is the plus key itself, which shares a key with "="
     let (body, plus) = match text.strip_suffix("++") {
         Some(b) => (b.to_string(), true),
         None => (text.clone(), false),
@@ -75,7 +75,7 @@ fn key_code(name: &str) -> Option<u32> {
     NAMED.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
 }
 
-/// Show `<ctrl>+<alt>+s` as `Ctrl + Alt + S`.
+/** Shows `<ctrl>+<alt>+s` as `Ctrl + Alt + S`. */
 pub fn pretty(text: &str) -> String {
     if text.trim().is_empty() {
         return "Off".into();
@@ -94,7 +94,7 @@ pub fn pretty(text: &str) -> String {
 
 pub enum HotkeyEvent {
     Pressed(i32),
-    /// The combination is invalid or another program already uses it.
+    /** The hotkey that Windows refused, and the reason. */
     Rejected(i32, String),
 }
 
@@ -112,7 +112,7 @@ impl Hotkeys {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || unsafe {
             let mut msg = MSG::default();
-            // Creates the message queue before anyone posts to it.
+            // creates the message queue before anyone posts to it
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
             let _ = tx.send(GetCurrentThreadId());
             let mut active: Vec<i32> = Vec::new();
@@ -145,7 +145,7 @@ impl Hotkeys {
         Self { thread_id: rx.recv().unwrap_or(0), wanted }
     }
 
-    /// Replace all hotkeys. An empty text turns one off.
+    /** Replaces all hotkeys. An empty text turns one off. */
     pub fn set(&self, hotkeys: Vec<(i32, String)>) {
         *self.wanted.lock().unwrap() = hotkeys;
         unsafe {

@@ -1,4 +1,4 @@
-//! The identification job: record, ask Shazam, fall back to vocal matching, fetch lyrics.
+/*! Identifies a song: records, asks Shazam, falls back to its words and fetches the lyrics. */
 
 use crate::capture::{Capture, Clip, Source};
 use crate::media::{self, Session};
@@ -21,22 +21,22 @@ const EARLY_CHECK: f64 = 4.0;
 pub enum Event {
     Status(String),
     Level(f32),
-    /// Bytes downloaded and total for the speech model.
+    /** The bytes downloaded and the total for the speech model. */
     Download(u64, u64),
-    /// Song found. The time is when the capture started, on the monotonic clock.
+    /** The song that was found, and the monotonic time at which the capture started. */
     Track(Box<TrackInfo>, f64),
-    /// Song named by a media player, which also knows its position.
+    /** The song that a media player named, and the session with its position. */
     Player(Box<TrackInfo>, Box<Session>),
     Lyrics(LyricsResult, Option<f64>),
     LyricsFailed(String),
-    /// Decoded cover art: RGBA pixels, width and height.
+    /** The cover as RGBA pixels, with its width and height. */
     Cover(Arc<Vec<u8>>, [usize; 2]),
-    /// Nothing was found. The flag is true when no audio was playing.
+    /** The message for the user. The flag is set when no audio was playing. */
     Failed(String, bool),
     Done,
 }
 
-/// Things kept between jobs.
+/** Holds what is kept between jobs. */
 #[derive(Clone)]
 pub struct Shared {
     pub cache: Arc<Mutex<LyricsCache>>,
@@ -74,8 +74,10 @@ impl Job {
         job
     }
 
-    /// Listen and identify. When a player says what it is playing, that is checked meanwhile,
-    /// and the first good answer wins.
+    /**
+     * Listens and identifies the song, and asks the player at the same time. The first good answer
+     * wins.
+     */
     pub fn identify(settings: &AppSettings, player: Option<Session>, shared: Shared, emit: Emit) -> Self {
         let settings = settings.clone();
         let work = move |w: &Worker| {
@@ -84,7 +86,7 @@ impl Job {
                 thread::spawn(move || w.ask_player(session))
             });
             if let Err(failed) = w.identify(&settings) {
-                // Give a slow answer from the player its chance before giving up.
+                // waits for a slow answer from the player before giving up
                 if let Some(h) = helper {
                     let _ = h.join();
                 }
@@ -96,12 +98,12 @@ impl Job {
         Self::spawn(emit, work, shared)
     }
 
-    /// Fetch lyrics and art for a song already known, such as one from history.
+    /** Fetches lyrics and art for a song that is already known. */
     pub fn details(track: TrackInfo, use_cache: bool, player: Option<Session>, shared: Shared, emit: Emit) -> Self {
         Self::spawn(emit, move |w| w.details(track, use_cache, player.as_ref()), shared)
     }
 
-    /// Download the speech model ahead of time.
+    /** Downloads the speech model ahead of time. */
     pub fn download_model(size: String, shared: Shared, emit: Emit) -> Self {
         Self::spawn(
             emit,
@@ -117,8 +119,9 @@ impl Job {
     }
 }
 
-/// Two workers can look for the same song: one listens, the other asks the player.
+/** The worker that listens. It runs next to `PLAYER`. */
 const LISTENER: u8 = 1;
+/** The worker that asks the media player. */
 const PLAYER: u8 = 2;
 
 #[derive(Clone)]
@@ -127,17 +130,17 @@ struct Worker {
     emit: Emit,
     shared: Shared,
     me: u8,
-    /// Who found the song first, 0 until then.
+    /** The worker that found the song first, or 0. */
     winner: Arc<AtomicU8>,
 }
 
-/// Mono 16 kHz audio ready for Shazam.
+/** Converts a clip to the mono 16 kHz audio that Shazam expects. */
 fn for_shazam(clip: &Clip) -> Vec<i16> {
     let mono = dsp::resample(&dsp::to_mono(&clip.samples, clip.channels), clip.rate, fingerprint::RATE);
     dsp::normalize(&mono, 1).pcm
 }
 
-/// Left minus right, which removes voice chat from stereo music.
+/** Returns left minus right, which removes voice chat from stereo music. */
 fn side_for_shazam(clip: &Clip, need_voice: bool) -> Option<Vec<i16>> {
     if clip.channels != 2 {
         return None;
@@ -147,7 +150,7 @@ fn side_for_shazam(clip: &Clip, need_voice: bool) -> Option<Vec<i16>> {
     Some(dsp::normalize(&dsp::resample(&side, clip.rate, fingerprint::RATE), 1).pcm)
 }
 
-/// Most stretch a match may need and still be trusted by itself.
+/** The most stretch a match may need and still be trusted by itself. */
 const CLEAN_SKEW: f64 = 0.004;
 
 impl Worker {
@@ -155,7 +158,7 @@ impl Worker {
         let winner = self.winner.load(Ordering::Relaxed);
         self.cancel.load(Ordering::Relaxed) || (winner != 0 && winner != self.me)
     }
-    /// True for the first worker with an answer. From then on the other one is cancelled.
+    /** Returns true for the first worker with an answer, and cancels the other one. */
     fn wins(&self) -> bool {
         self.winner.compare_exchange(0, self.me, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
@@ -168,7 +171,7 @@ impl Worker {
         self.send(Event::Status(text.into()));
     }
 
-    /// Record until `until` seconds after the start. False when cancelled.
+    /** Records until `until` seconds after the start. Returns false when cancelled. */
     fn listen(&self, capture: &Capture, until: f64) -> bool {
         while monotonic() - capture.started_at < until {
             if self.cancelled() {
@@ -183,59 +186,62 @@ impl Worker {
         !self.cancelled()
     }
 
-    /// `Err` holds what to tell the person when nothing was found.
+    /** Asks Shazam once at `EARLY_CHECK`, while recording goes on. */
+    fn early_check(&self, capture: &Capture) -> Result<Option<(TrackInfo, f64)>, ShazamError> {
+        if !self.listen(capture, EARLY_CHECK) {
+            return Ok(None);
+        }
+        let clip = capture.snapshot();
+        if clip.is_silent() {
+            return Ok(None);
+        }
+        let query = thread::spawn(move || net::shazam(&for_shazam(&clip), 5.5));
+        while !query.is_finished() {
+            if self.cancelled() {
+                return Ok(None);
+            }
+            self.send(Event::Level(capture.level()));
+            thread::sleep(Duration::from_millis(40));
+        }
+        let answer = query.join().unwrap_or(Ok(None));
+        self.status("Listening a little longer...");
+        answer
+    }
+
+    /** Finds the song that is playing. `Err` holds the message for the user. */
     fn identify(&self, settings: &AppSettings) -> Result<(), Event> {
         let source = if settings.audio_source == "process" {
             Source::Process(settings.target_process.clone())
         } else {
             Source::System
         };
-        let capture = match Capture::start(&source) {
-            Ok(c) => c,
-            Err(e) => {
-                crate::log!("capture failed: {e}");
-                return Err(Event::Failed(format!("Could not record audio: {e}"), false));
-            }
-        };
+        let capture = Capture::start(&source).map_err(|e| {
+            crate::log!("capture failed: {e}");
+            Event::Failed(format!("Could not record audio: {e}"), false)
+        })?;
         let started = capture.started_at;
-        match &capture.fallback {
-            Some(note) => self.status(note.clone()),
-            None => self.status("Listening..."),
-        }
+        self.status(capture.fallback.as_deref().unwrap_or("Listening..."));
 
-        // A quick check after four seconds, while recording goes on.
         let duration = settings.capture_duration;
         let early = duration >= 6.0 && !PACING.lock().unwrap().skip_early_check(monotonic());
         let mut problem = None;
-        // A match that had to be bent to fit. It counts only if the words say nothing better.
+        // a stretched match, used only if the words give nothing better
         let mut doubtful: Option<TrackInfo> = None;
         if early {
-            if !self.listen(&capture, EARLY_CHECK) {
-                return Ok(());
+            match self.early_check(&capture) {
+                Ok(Some((track, skew))) if skew <= CLEAN_SKEW => {
+                    drop(capture);
+                    return self.found(track, started);
+                }
+                Ok(Some((track, skew))) => {
+                    crate::log!("unsure about {} (skew {skew:.4})", track.display_name());
+                    doubtful = Some(track);
+                }
+                Ok(None) => {}
+                Err(e) => problem = Some(e),
             }
-            let clip = capture.snapshot();
-            if !clip.is_silent() {
-                let query = thread::spawn(move || net::shazam(&for_shazam(&clip), 5.5));
-                while !query.is_finished() {
-                    if self.cancelled() {
-                        return Ok(());
-                    }
-                    self.send(Event::Level(capture.level()));
-                    thread::sleep(Duration::from_millis(40));
-                }
-                match query.join() {
-                    Ok(Ok(Some((track, skew)))) => {
-                        if skew <= CLEAN_SKEW {
-                            drop(capture);
-                            return self.found(track, started);
-                        }
-                        crate::log!("unsure about {} (skew {skew:.4})", track.display_name());
-                        doubtful = Some(track);
-                    }
-                    Ok(Err(e)) => problem = Some(e),
-                    _ => {}
-                }
-                self.status("Listening a little longer...");
+            if self.cancelled() {
+                return Ok(());
             }
         }
 
@@ -258,7 +264,7 @@ impl Worker {
         }
 
         self.status("Identifying...");
-        // At most two Shazam requests per spot, so its per-minute allowance lasts.
+        // two Shazam requests per spot keep its per-minute allowance from running out
         let mut attempts: Vec<(bool, Vec<i16>)> = Vec::new();
         match side_for_shazam(&clip, true) {
             Some(side) if early => attempts.push((true, side)),
@@ -291,7 +297,7 @@ impl Worker {
             }
         }
 
-        // Do not start a large download when there is already an answer.
+        // avoids a large download when there is already an answer
         let ready = doubtful.is_none() || whisper::is_downloaded(&settings.vocal_model_size);
         if settings.vocal_fallback_enabled && ready && !self.cancelled() {
             match self.vocal(&clip, &settings.vocal_model_size) {
@@ -317,8 +323,10 @@ impl Worker {
         Err(Event::Failed(text, false))
     }
 
-    /// Check what a media player says it is playing. It answers at once and knows the exact
-    /// position, but a video is only believed when its length is that of a real song.
+    /**
+     * Checks the song a media player names. A video is only believed when its length fits a real
+     * song.
+     */
     fn ask_player(&self, session: Session) {
         let Some(mut track) = track_from_media(&session.media, &session.album) else { return };
         let official = is_official(&session.media, &session.album);
@@ -338,7 +346,7 @@ impl Worker {
         let known = lyrics.has_lyrics() || lyrics.instrumental;
         let off = length.map(|l| (l - session.duration).abs());
         let believed = if known {
-            // A music video with a long intro has other timing than the song.
+            // a music video with a long intro has other timing than the song
             off.map_or(official, |off| off <= if official { 8.0 } else { 3.0 })
                 && (official || lyrics.is_synced())
         } else {
@@ -384,7 +392,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Lyrics and cover art, fetched at the same time.
+    /** Fetches lyrics and cover art at the same time. */
     fn details(&self, mut track: TrackInfo, use_cache: bool, player: Option<&Session>) {
         self.status("Fetching lyrics...");
         let (worker, art_track, player) = (self.clone(), track.clone(), player.cloned());
@@ -400,7 +408,7 @@ impl Worker {
                         let mut cache = self.shared.cache.lock().unwrap();
                         let _ = match lyrics.has_lyrics() || lyrics.instrumental {
                             true => {
-                                // The song's own length, not that of the video it plays in.
+                                // stores the song's own length instead of the video's
                                 let length = length.or(track.duration_sec);
                                 cache.put(&TrackInfo { duration_sec: length, ..track.clone() }, &lyrics)
                             }
@@ -424,7 +432,6 @@ impl Worker {
         })
     }
 
-    // ---- vocal matching ----
 
     fn vocal(&self, clip: &Clip, size: &str) -> Result<Option<TrackInfo>, String> {
         if !whisper::is_downloaded(size) {
@@ -436,7 +443,7 @@ impl Worker {
         let transcript = {
             let mut slot = self.shared.transcriber.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_none_or(|t| t.size != size) {
-                *slot = None; // free the old model before loading another
+                *slot = None; // frees the old model before loading another
                 *slot = Some(Transcriber::load(size)?);
             }
             slot.as_mut().unwrap().transcribe(&pcm, &|| self.cancelled())?
@@ -452,7 +459,7 @@ impl Worker {
     }
 }
 
-/// Seconds without use after which the speech model leaves memory. It takes over 1 GB.
+/** The seconds without use after which the speech model leaves memory. */
 const KEEP_MODEL: u64 = 30;
 
 fn free_later(model: Arc<Mutex<Option<Transcriber>>>) {
@@ -467,7 +474,7 @@ fn free_later(model: Arc<Mutex<Option<Transcriber>>>) {
     });
 }
 
-/// The clip as the speech model wants it: 16 kHz, one channel, no rumble, full volume.
+/** Prepares a clip for the speech model: 16 kHz, one channel, no rumble, full volume. */
 pub fn for_words(clip: &Clip) -> Vec<f32> {
     const RATE: u32 = 16_000;
     let mono = dsp::to_mono(&clip.samples, clip.channels);
@@ -488,8 +495,10 @@ fn decode(bytes: &[u8]) -> Option<Art> {
     Some((img.into_raw(), size))
 }
 
-/// The player's own picture is there at once, and is right for songs no catalogue has. For
-/// ordinary videos it is a still image, so the real cover is better.
+/**
+ * Returns the cover. The player's own picture comes first for official songs, and last for videos,
+ * where it is a still image.
+ */
 fn art(track: &TrackInfo, player: Option<&Session>) -> Option<Art> {
     let Some(s) = player else { return cover(track) };
     let picture = || decode(&media::picture(&s.app).ok()?).filter(|(_, [w, h])| *w.min(h) >= 100);
@@ -502,12 +511,8 @@ fn art(track: &TrackInfo, player: Option<&Session>) -> Option<Art> {
 
 pub fn cover(track: &TrackInfo) -> Option<Art> {
     let decode = |url: &str| decode(&net::get_bytes(url, 8.0).ok()?);
-    if !track.cover_art_url.is_empty() {
-        if let Some(art) = decode(&track.cover_art_url) {
-            return Some(art);
-        }
-    }
-    decode(&net::itunes_lookup(track)?.0)
+    let known = Some(&track.cover_art_url).filter(|url| !url.is_empty());
+    known.and_then(|url| decode(url)).or_else(|| decode(&net::itunes_lookup(track)?.0))
 }
 
 struct Match {
@@ -515,7 +520,7 @@ struct Match {
     score: f64,
 }
 
-/// Compare the words heard with a song's lyrics from LRCLIB, which also gives the position.
+/** Compares the words heard with a song's lyrics from LRCLIB, which also gives the position. */
 fn check(track: &TrackInfo, segments: &[Segment]) -> Option<Match> {
     let title = lyrics::clean_track_title(&track.title);
     let artist = lyrics::clean_artist_name(&track.artist);
@@ -531,7 +536,7 @@ fn check(track: &TrackInfo, segments: &[Segment]) -> Option<Match> {
     Some(Match { track: TrackInfo { match_offset, duration_sec, ..track.clone() }, score })
 }
 
-/// Find the song whose lyrics contain the words heard.
+/** Finds the song whose lyrics contain the words heard. */
 pub fn find_by_words(segments: &[Segment], cancelled: &dyn Fn() -> bool) -> Option<TrackInfo> {
     let mut hits = Vec::new();
     let mut best: Option<Match> = None;
@@ -548,7 +553,7 @@ pub fn find_by_words(segments: &[Segment], cancelled: &dyn Fn() -> bool) -> Opti
             if !seen.insert(vm::candidate_key(&track.title, &track.artist)) {
                 continue;
             }
-            // Songs missing from LRCLIB still count by their words, without a position.
+            // songs missing from LRCLIB still count by their words, without a position
             let penalty = vm::variant_penalty(&track.title);
             let mut found = check(&track, segments)
                 .unwrap_or(Match { track, score: text_score + penalty - 0.1 });
@@ -568,15 +573,15 @@ pub fn find_by_words(segments: &[Segment], cancelled: &dyn Fn() -> bool) -> Opti
     Some(original_of(best, segments).track)
 }
 
-/// Prefer the well-known original over a cover with the same words.
+/** Replaces a cover with the well-known original that has the same words. */
 fn original_of(found: Match, segments: &[Segment]) -> Match {
     let title = lyrics::clean_track_title(&found.track.title);
     let (key, artist) = vm::candidate_key(&found.track.title, &found.track.artist);
-    // Title search lists popular songs first, so the first plain copy is the original.
+    // title search lists popular songs first, so the first plain copy is the original
     let variant = vm::is_variant_title(&found.track.title);
     let original = net::search_by_title(&title).into_iter().find(|h| {
         let other = vm::candidate_key(&h.track.title, &h.track.artist).0;
-        // Uploaders often name a remix "Artist - Title", with themselves as the artist.
+        // uploaders often name a remix "Artist - Title" and themselves as the artist
         (other == key || (variant && other.len() > 3 && key.contains(&other)))
             && !vm::is_variant_title(&h.track.title)
     });
@@ -591,8 +596,7 @@ fn original_of(found: Match, segments: &[Segment]) -> Match {
     }
 }
 
-/// Built-in example song, so the app can be tried without any audio.
-/// The words are original to this app.
+/** Returns a built-in example song. Its words are original to this app. */
 pub fn demo() -> (TrackInfo, LyricsResult) {
     let track = TrackInfo {
         album: "Built-in example".into(),

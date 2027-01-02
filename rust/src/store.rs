@@ -1,10 +1,12 @@
-//! Settings, theme, history, nudges and lyrics cache, kept as JSON files that
-//! use the same names and fields as the original app.
+/*!
+ * Keeps settings, theme, history, nudges and lyrics as JSON files. They use the same names and
+ * fields as the original app.
+ */
 
 use crate::lyrics::{self, song_key};
 use crate::models::{display_name, round_to, LyricLine, LyricsResult, TrackInfo};
 use crate::{
-    DEFAULT_CAPTURE_SECONDS, DEFAULT_CLICKTHROUGH_HOTKEY, DEFAULT_HOTKEY, DEFAULT_OVERLAY_HOTKEY,
+    CAPTURE_SECONDS, CLICKTHROUGH_HOTKEY, DEFAULT_HOTKEY, OVERLAY_HOTKEY,
 };
 use chrono::{Datelike, Local, NaiveDateTime};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -13,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-/// Where settings live. LYRICSLARPER_DATA overrides it, for a portable copy or testing.
+/**
+ * Returns the folder for settings. `LYRICSLARPER_DATA` overrides it, for a portable copy or
+ * testing.
+ */
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("LYRICSLARPER_DATA").filter(|d| !d.is_empty()) {
         return dir.into();
@@ -26,12 +31,12 @@ fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// A missing or damaged file gives the default value.
+/** Loads a file. Returns the default value if the file is missing or damaged. */
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Write to a temporary file first, so a crash never leaves a half-written one.
+/** Writes to a temporary file first, so a crash never leaves a half-written one. */
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -47,7 +52,7 @@ pub struct AppSettings {
     pub identify_hotkey: String,
     pub clickthrough_hotkey: String,
     pub capture_duration: f64,
-    /// "system" or "process".
+    /** Either "system" or "process". */
     pub audio_source: String,
     pub target_process: String,
     pub always_on_top: bool,
@@ -57,14 +62,13 @@ pub struct AppSettings {
     pub vocal_model_size: String,
     pub normal_geometry: Option<[i32; 4]>,
     pub overlay_position: Option<[i32; 2]>,
-    // Settings below are new in the Rust version.
+    // the original has no fields for `follow_player` to `tray_hint_shown`
     pub overlay_hotkey: String,
-    /// Show lyrics for whatever the media player reports, without listening.
+    /** Shows lyrics for whatever the media player reports, without listening. */
     pub follow_player: bool,
     pub notifications: bool,
     pub overlay_scale: f32,
     pub tray_hint_shown: bool,
-    // These have the same names as in the original.
     pub pause_hotkey: String,
     pub nudge_back_hotkey: String,
     pub nudge_fwd_hotkey: String,
@@ -72,7 +76,7 @@ pub struct AppSettings {
     pub game_profiles: Vec<GameProfile>,
 }
 
-/// Where the overlay goes while a game is in front.
+/** Says where the overlay goes while a game is in front. */
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameProfile {
@@ -109,7 +113,7 @@ impl GameProfile {
     }
 }
 
-/// "Game.exe" as "Game".
+/** Shortens "Game.exe" to "Game". */
 pub fn stem(process: &str) -> &str {
     let p = process.trim();
     match p.len().checked_sub(4).and_then(|i| Some((p.get(..i)?, p.get(i..)?))) {
@@ -122,8 +126,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             identify_hotkey: DEFAULT_HOTKEY.into(),
-            clickthrough_hotkey: DEFAULT_CLICKTHROUGH_HOTKEY.into(),
-            capture_duration: DEFAULT_CAPTURE_SECONDS,
+            clickthrough_hotkey: CLICKTHROUGH_HOTKEY.into(),
+            capture_duration: CAPTURE_SECONDS,
             audio_source: "system".into(),
             target_process: "Discord.exe".into(),
             always_on_top: false,
@@ -133,7 +137,7 @@ impl Default for AppSettings {
             vocal_model_size: "small".into(),
             normal_geometry: None,
             overlay_position: None,
-            overlay_hotkey: DEFAULT_OVERLAY_HOTKEY.into(),
+            overlay_hotkey: OVERLAY_HOTKEY.into(),
             follow_player: false,
             notifications: true,
             overlay_scale: 1.0,
@@ -154,7 +158,7 @@ impl AppSettings {
             if s.is_empty() { default.to_string() } else { s.to_string() }
         };
         self.identify_hotkey = or(&self.identify_hotkey, DEFAULT_HOTKEY);
-        self.clickthrough_hotkey = self.clickthrough_hotkey.trim().into(); // empty turns it off
+        self.clickthrough_hotkey = self.clickthrough_hotkey.trim().into(); // an empty text turns it off
         for key in [
             &mut self.overlay_hotkey,
             &mut self.pause_hotkey,
@@ -170,11 +174,8 @@ impl AppSettings {
             seen.push(name);
             new
         });
-        self.overlay_scale = if self.overlay_scale.is_finite() {
-            self.overlay_scale.clamp(0.8, 2.0)
-        } else {
-            1.0
-        };
+        self.overlay_scale =
+            if self.overlay_scale.is_finite() { self.overlay_scale.clamp(0.8, 2.0) } else { 1.0 };
         self.target_process = or(&self.target_process, "Discord.exe");
         self.audio_source = match self.audio_source.trim().to_lowercase().as_str() {
             "process" | "discord" => "process",
@@ -187,15 +188,15 @@ impl AppSettings {
         self.capture_duration = if self.capture_duration.is_finite() {
             round_to(self.capture_duration.clamp(4.0, 12.0), 1)
         } else {
-            DEFAULT_CAPTURE_SECONDS
+            CAPTURE_SECONDS
         };
         self
     }
 }
 
-pub type Rect = [i32; 4]; // x, y, width, height
+pub type Rect = [i32; 4]; // holds x, y, width and height
 
-/// Keep a saved window on a connected screen, e.g. after a monitor is unplugged.
+/** Keeps a saved window on a connected screen, for example after a monitor is unplugged. */
 pub fn clamp_to_screens(rect: Rect, screens: &[Rect]) -> Rect {
     let [x, y, w, h] = [rect[0], rect[1], rect[2].max(200), rect[3].max(90)];
     let overlap = |s: &Rect| {
@@ -266,7 +267,7 @@ impl HistoryEntry {
     }
 }
 
-/// Song history, newest first.
+/** Stores the song history, newest first. */
 pub struct History {
     path: PathBuf,
     pub entries: Vec<HistoryEntry>,
@@ -274,6 +275,7 @@ pub struct History {
 
 impl History {
     const MAX: usize = 200;
+    const REPEAT_SECONDS: i64 = 20;
 
     pub fn open(path: PathBuf) -> Self {
         let mut entries: Vec<HistoryEntry> = load_json(&path);
@@ -281,17 +283,17 @@ impl History {
         Self { path, entries }
     }
 
-    /// Add a song. The same song again within 20 seconds replaces the newest entry.
+    /** Adds a song. A repeat within `REPEAT_SECONDS` replaces the newest entry. */
     pub fn add(&mut self, track: &TrackInfo, source: &str, now: NaiveDateTime) -> io::Result<()> {
         let repeat = self.entries.first().is_some_and(|e| {
             e.title.to_lowercase() == track.title.to_lowercase()
                 && e.artist.to_lowercase() == track.artist.to_lowercase()
                 && NaiveDateTime::parse_from_str(&e.identified_at, TIME_FORMAT)
-                    .is_ok_and(|t| (now - t).num_seconds().abs() <= 20)
+                    .is_ok_and(|t| (now - t).num_seconds().abs() <= Self::REPEAT_SECONDS)
         });
-        // A favorite song stays a favorite when it is heard again.
+        // a favorite song stays a favorite when it is heard again
         let same = |e: &&HistoryEntry| {
-            song_key(&e.title, &e.artist) == song_key(&track.title, &track.artist)
+            song_key(&e.title, &e.artist) == track.key()
         };
         let favorite = self.entries.iter().find(same).is_some_and(|e| e.favorite);
         if repeat {
@@ -310,7 +312,7 @@ impl History {
                 favorite,
             },
         );
-        // Drop the oldest songs first, but never favorites.
+        // drops the oldest songs first, but never favorites
         while self.entries.len() > Self::MAX {
             let Some(oldest) = self.entries.iter().rposition(|e| !e.favorite) else { break };
             self.entries.remove(oldest);
@@ -325,13 +327,13 @@ impl History {
         self.save()
     }
 
-    /// Remove everything except favorites.
+    /** Removes everything except favorites. */
     pub fn clear(&mut self) -> io::Result<()> {
         self.entries.retain(|e| e.favorite);
         self.save()
     }
 
-    /// Star or unstar a song, on every entry it has.
+    /** Stars or unstars a song, on every entry it has. */
     pub fn toggle_favorite(&mut self, index: usize) -> io::Result<()> {
         let Some(e) = self.entries.get(index) else { return Ok(()) };
         let (key, on) = (song_key(&e.title, &e.artist), !e.favorite);
@@ -343,9 +345,9 @@ impl History {
         self.save()
     }
 
-    /// The history as a spreadsheet file.
+    /** Returns the history as a spreadsheet file. */
     pub fn to_csv(&self) -> String {
-        // A leading = + - @ would run as a formula in Excel, so it gets a quote mark.
+        // a quote mark stops Excel from running text that starts with = + - @ as a formula
         let cell = |s: &str| {
             let risky = s.starts_with(['=', '+', '-', '@', '\t']);
             format!("\"{}{}\"", if risky { "'" } else { "" }, s.replace('"', "\"\""))
@@ -373,7 +375,7 @@ trait Stamped {
     fn stamp(&self) -> f64;
 }
 
-/// Entries from before duets had one spelling.
+/** Updates the keys of entries saved before duets had one spelling. */
 fn with_new_keys<T>(map: HashMap<String, T>) -> HashMap<String, T> {
     map.into_iter().map(|(key, value)| (lyrics::duet_key(&key), value)).collect()
 }
@@ -398,7 +400,7 @@ impl Stamped for Nudge {
     }
 }
 
-/// Manual lyric timing corrections, remembered per song.
+/** Remembers manual timing corrections per song. */
 pub struct Nudges {
     path: PathBuf,
     map: HashMap<String, Nudge>,
@@ -410,13 +412,13 @@ impl Nudges {
     }
 
     pub fn get(&self, track: &TrackInfo) -> f64 {
-        song_key(&track.title, &track.artist)
+        track.key()
             .and_then(|k| self.map.get(&k))
             .map_or(0.0, |n| round_to(n.nudge.clamp(-30.0, 30.0), 2))
     }
 
     pub fn set(&mut self, track: &TrackInfo, seconds: f64) -> io::Result<()> {
-        let Some(key) = song_key(&track.title, &track.artist) else { return Ok(()) };
+        let Some(key) = track.key() else { return Ok(()) };
         let nudge = round_to(seconds.clamp(-30.0, 30.0), 2);
         if nudge.abs() < 0.05 {
             if self.map.remove(&key).is_none() {
@@ -430,8 +432,7 @@ impl Nudges {
     }
 }
 
-// Missing fields get a default: the original leaves most out for songs without lyrics, and one
-// unreadable entry would lose the whole file.
+// the original leaves out empty fields, and one unreadable entry would lose the whole file
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct CachedLyrics {
@@ -441,7 +442,7 @@ struct CachedLyrics {
     plain_lyrics: String,
     synced_lines: Vec<(f64, String)>,
     duration_sec: Option<f64>,
-    /// Every source was asked and none had lyrics.
+    /** Set when every source was asked and none had lyrics. */
     miss: bool,
 }
 
@@ -451,7 +452,7 @@ impl Stamped for CachedLyrics {
     }
 }
 
-/// Lyrics already fetched, kept for 30 days.
+/** Keeps the lyrics that were already fetched, for a limited time. */
 pub struct LyricsCache {
     path: PathBuf,
     map: HashMap<String, CachedLyrics>,
@@ -465,9 +466,11 @@ impl LyricsCache {
         Self { map: with_new_keys(load_json(&path)), path }
     }
 
-    /// Cached lyrics and the song's duration. Empty lyrics mean there are none to be found.
+    /**
+     * Returns cached lyrics and the song's duration. Empty lyrics mean there are none to be found.
+     */
     pub fn get(&self, track: &TrackInfo) -> Option<(LyricsResult, Option<f64>)> {
-        let c = self.map.get(&song_key(&track.title, &track.artist)?)?;
+        let c = self.map.get(&track.key()?)?;
         if unix_now() - c.ts > if c.miss { Self::MISS_TTL } else { Self::TTL } {
             return None;
         }
@@ -483,7 +486,7 @@ impl LyricsCache {
     }
 
     pub fn put(&mut self, track: &TrackInfo, lyrics: &LyricsResult) -> io::Result<()> {
-        let Some(key) = song_key(&track.title, &track.artist) else { return Ok(()) };
+        let Some(key) = track.key() else { return Ok(()) };
         if !lyrics.has_lyrics() && !lyrics.instrumental {
             return Ok(());
         }
@@ -505,9 +508,9 @@ impl LyricsCache {
         save_json(&self.path, &self.map)
     }
 
-    /// Remember for a day that a song has no lyrics, so it is not searched for every time.
+    /** Remembers for a while that a song has no lyrics, so it is not searched for every time. */
     pub fn put_miss(&mut self, track: &TrackInfo) -> io::Result<()> {
-        let Some(key) = song_key(&track.title, &track.artist) else { return Ok(()) };
+        let Some(key) = track.key() else { return Ok(()) };
         self.map.insert(
             key,
             CachedLyrics {

@@ -1,4 +1,4 @@
-//! Offline speech recognition for the vocal fallback: OpenAI Whisper on the CPU.
+/*! Recognizes sung words offline with OpenAI Whisper on the CPU. */
 
 use crate::net::AGENT;
 use crate::vocal_match::{is_hallucination, Segment, Word};
@@ -13,13 +13,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
-/// Below this the language guess is noise, which means there are no clear vocals.
+/**
+ * The probability below which the language guess is noise, which means there are no clear vocals.
+ */
 const MIN_LANGUAGE_PROBABILITY: f64 = 0.40;
 const MAX_TOKENS: usize = 160;
 const MAX_ROUNDS: usize = 3;
-/// Seconds that must be left to decode once more.
+/** The silence kept after a clip, in 10 ms frames. A shorter input is much faster to recognize. */
+const MARGIN_FRAMES: usize = 100;
+/** The seconds that must be left to decode once more. */
 const MIN_REST: f64 = 1.6;
-/// Stop decoding once this many words can be searched for.
+/** The number of words that is enough for a search. */
 const ENOUGH_WORDS: usize = 12;
 
 pub fn model_dir(size: &str) -> PathBuf {
@@ -38,7 +42,7 @@ pub fn download_megabytes(size: &str) -> u32 {
     }
 }
 
-/// Download a model, resuming a partial file. `progress` gets bytes done and total.
+/** Downloads a model and resumes a partial file. `progress` gets the bytes done and the total. */
 pub fn download(
     size: &str,
     cancelled: &dyn Fn() -> bool,
@@ -90,7 +94,7 @@ fn fetch(
             (have, range.rsplit('/').next().and_then(|v| v.parse().ok()).unwrap_or(0))
         }
         416 => {
-            // The partial file no longer fits the server's copy.
+            // the partial file no longer fits the server's copy
             let _ = fs::remove_file(part);
             return Err("download restarted".into());
         }
@@ -131,7 +135,7 @@ pub struct Transcriber {
     config: Config,
     filters: Vec<f32>,
     vocab: Vec<Vec<u8>>,
-    /// Language tokens with their codes.
+    /** The language tokens with their codes. */
     languages: Vec<(u32, String)>,
     sot: u32,
     eot: u32,
@@ -145,11 +149,11 @@ pub struct Transcript {
     pub segments: Vec<Segment>,
     pub language: String,
     pub language_probability: f64,
-    /// How sure each decoding round was, for the log.
+    /** How sure each decoding round was, for the log. */
     pub notes: Vec<String>,
 }
 
-/// One decoding round.
+/** Holds the result of one decoding round. */
 struct Part {
     segments: Vec<Segment>,
     language: String,
@@ -202,7 +206,7 @@ impl Transcriber {
         })
     }
 
-    /// Transcribe mono 16 kHz audio of up to 30 seconds.
+    /** Transcribes mono 16 kHz audio of up to 30 seconds. */
     pub fn transcribe(
         &mut self,
         pcm: &[f32],
@@ -211,8 +215,10 @@ impl Transcriber {
         self.run(pcm, cancelled).map_err(|e| e.to_string())
     }
 
-    /// Decode the clip, then decode again from where the last sentence ended, because the model
-    /// often stops at a break in the singing.
+    /**
+     * Decodes the clip, then decodes again from the end of the last sentence, because the model
+     * often stops at a break in the singing.
+     */
     fn run(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> candle_core::Result<Transcript> {
         let second = w::SAMPLE_RATE as f64;
         let length = pcm.len() as f64 / second;
@@ -235,7 +241,7 @@ impl Transcriber {
                 s.end += from;
                 out.segments.push(s);
             }
-            // Nothing heard: the words may begin later in the clip.
+            // the words may begin later in a clip where nothing was heard
             from += end.unwrap_or(2.5).max(1.0);
         }
         Ok(out)
@@ -246,7 +252,9 @@ impl Transcriber {
         let mels = self.config.num_mel_bins;
         let mel = pcm_to_mel(&self.config, pcm, &self.filters);
         let frames = mel.len() / mels;
-        let mel = Tensor::from_vec(mel, (1, mels, frames), &device)?.narrow(2, 0, w::N_FRAMES)?;
+        // the encoder halves the frames, so their number must be even
+        let used = (pcm.len() / w::HOP_LENGTH + MARGIN_FRAMES).next_multiple_of(2).min(w::N_FRAMES);
+        let mel = Tensor::from_vec(mel, (1, mels, frames), &device)?.narrow(2, 0, used)?;
         let audio = self.model.encoder.forward(&mel, true)?;
         self.model.decoder.reset_kv_cache();
 
@@ -280,7 +288,7 @@ impl Transcriber {
         }
         let average = chosen.iter().map(|c| c.1).sum::<f64>() / chosen.len().max(1) as f64;
         out.note += &format!(", average {average:.2}");
-        // Music alone also counts as "no speech", so that alone is not a reason to give up.
+        // music alone also counts as "no speech", which alone is not a reason to give up
         if average >= if no_speech > 0.85 { -0.8 } else { -1.65 } {
             let length = pcm.len() as f64 / w::SAMPLE_RATE as f64;
             out.segments = self.segments(&chosen, length);
@@ -288,7 +296,7 @@ impl Transcriber {
         Ok(out)
     }
 
-    /// Log probabilities of the next token.
+    /** Returns the log probabilities of the next token. */
     fn log_probs(&mut self, tokens: &[u32], audio: &Tensor, flush: bool) -> candle_core::Result<Vec<f32>> {
         let input = Tensor::new(tokens, &Device::Cpu)?.unsqueeze(0)?;
         let hidden = self.model.decoder.forward(&input, audio, flush)?;
@@ -297,8 +305,10 @@ impl Transcriber {
         log_softmax(&logits, D::Minus1)?.to_vec1()
     }
 
-    /// Best allowed token under Whisper's timestamp rules: times come in pairs around text,
-    /// never go backwards, and win when their total probability beats every word.
+    /**
+     * Picks the best token that Whisper's timestamp rules allow. Times come in pairs around text,
+     * never go backwards, and win when their total probability beats every word.
+     */
     fn pick(&self, logp: &[f32], so_far: &[u32]) -> (u32, f32) {
         let ts = self.timestamps;
         let is_time = |t: Option<&u32>| t.is_some_and(|t| *t >= ts);
@@ -325,7 +335,7 @@ impl Transcriber {
             if last && before {
                 return false;
             }
-            // Segments must not be empty, but one may start where the last ended.
+            // segments must not be empty, but one may start where the last ended
             latest.is_none_or(|l| if last { t >= l } else { t > l })
         };
         let best = |range: std::ops::Range<u32>| {
@@ -372,7 +382,7 @@ impl Transcriber {
         out
     }
 
-    /// Join tokens into words. A word's probability is the mean of its tokens'.
+    /** Joins tokens into words. A word's probability is the mean of its tokens'. */
     fn words(&self, tokens: &[(u32, f64)]) -> Vec<Word> {
         let mut groups: Vec<(Vec<u8>, Vec<f64>)> = Vec::new();
         for (t, lp) in tokens {
@@ -395,7 +405,7 @@ impl Transcriber {
     }
 }
 
-/// Whisper sometimes repeats one phrase forever.
+/** Returns whether Whisper is stuck repeating one phrase. */
 fn loops(tokens: &[u32]) -> bool {
     (1..=12).any(|n| {
         let need = if n < 4 { 8 } else { 4 };
@@ -406,7 +416,7 @@ fn loops(tokens: &[u32]) -> bool {
     })
 }
 
-/// The tokenizer writes raw bytes as printable characters. Turn them back into bytes.
+/** Turns the printable characters that the tokenizer writes for raw bytes back into bytes. */
 fn byte_vocab(vocab: &Value, size: usize) -> Vec<Vec<u8>> {
     let mut to_byte = HashMap::new();
     let mut extra = 0;
@@ -429,7 +439,7 @@ fn byte_vocab(vocab: &Value, size: usize) -> Vec<Vec<u8>> {
     out
 }
 
-/// Triangular mel filters on the Slaney scale, one row of N_FFT / 2 + 1 weights per band.
+/** Builds triangular mel filters on the Slaney scale, one row of N_FFT / 2 + 1 weights per band. */
 fn mel_filters(bands: usize) -> Vec<f32> {
     let step = 200.0 / 3.0;
     let log_step = 6.4f64.ln() / 27.0;
@@ -459,7 +469,7 @@ mod tests {
 
     #[test]
     fn mel_filters_match_the_reference_values() {
-        // First weights of librosa.filters.mel(sr=16000, n_fft=400, n_mels=80).
+        // the expected weights come from librosa.filters.mel(sr=16000, n_fft=400, n_mels=80)
         let f = mel_filters(80);
         assert_eq!(f.len(), 80 * 201);
         assert!((f[1] - 0.024862).abs() < 1e-4, "{}", f[1]);

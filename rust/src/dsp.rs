@@ -1,6 +1,6 @@
-//! Audio math: downmixing, normalization and removal of mono voices.
+/*! Mixes, normalizes and resamples audio, and removes mono voices. */
 
-/// RMS below this (-76 dBFS) counts as silence.
+/** The RMS below which audio counts as silence, about -76 dBFS. */
 pub const SILENCE_RMS: f32 = 0.00015;
 const MAX_GAIN_DB: f64 = 54.0;
 const TARGET_PEAK: f64 = 0.90;
@@ -12,7 +12,7 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / samples.len() as f64).sqrt() as f32
 }
 
-/// Map RMS to a 0..1 meter covering -64 dBFS to -6 dBFS.
+/** Maps RMS to a 0..1 meter from -64 dBFS to -6 dBFS. */
 pub fn meter_level(rms: f32) -> f32 {
     if rms <= 1e-4 {
         return 0.0;
@@ -20,8 +20,10 @@ pub fn meter_level(rms: f32) -> f32 {
     ((20.0 * rms.log10() + 64.0) / 58.0).clamp(0.0, 1.0)
 }
 
-/// Blend surround audio into stereo. Mono and stereo pass through.
-/// Returns interleaved samples and the channel count.
+/**
+ * Blends surround audio into stereo and leaves mono and stereo unchanged. Returns interleaved
+ * samples and the channel count.
+ */
 pub fn downmix(samples: &[f32], channels: usize) -> (Vec<f32>, usize) {
     let ch = channels.max(1);
     if samples.is_empty() || ch <= 2 {
@@ -57,8 +59,10 @@ pub struct Normalized {
     pub gain_db: f64,
 }
 
-/// Remove DC offset and boost quiet audio before 16-bit conversion.
-/// Gain follows the 99.5th percentile, so one loud ping cannot hold back a quiet song.
+/**
+ * Removes the DC offset and boosts quiet audio before 16-bit conversion. The gain follows the
+ * 99.5th percentile, so one loud ping cannot hold back a quiet song.
+ */
 pub fn normalize(samples: &[f32], channels: usize) -> Normalized {
     let ch = channels.max(1);
     let usable = samples.len() - samples.len() % ch;
@@ -102,8 +106,10 @@ pub fn normalize(samples: &[f32], channels: usize) -> Normalized {
     Normalized { pcm, rms: raw_rms, peak, gain_db: 20.0 * gain.log10() }
 }
 
-/// Left minus right, normalized. Voice chat is mono, so it cancels and stereo music stays.
-/// None when there is no stereo width, or when `need_voice` is set and no voice dominates.
+/**
+ * Returns left minus right, normalized. This cancels voice chat, which is mono, and keeps stereo
+ * music. Returns None without stereo width, or when `need_voice` is set and no voice dominates.
+ */
 pub fn side_channel(stereo: &[f32], need_voice: bool) -> Option<Vec<i16>> {
     let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
     let (mid, side): (Vec<f32>, Vec<f32>) = stereo
@@ -118,13 +124,13 @@ pub fn side_channel(stereo: &[f32], need_voice: bool) -> Option<Vec<i16>> {
     Some(normalize(&side, 1).pcm)
 }
 
-/// Average the channels of interleaved audio.
+/** Averages the channels of interleaved audio. */
 pub fn to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
     let ch = channels.max(1);
     samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect()
 }
 
-/// Resample mono audio with a windowed-sinc filter, so high notes do not fold back as noise.
+/** Resamples mono audio with a windowed-sinc filter, so high notes do not fold back as noise. */
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() {
         return samples.to_vec();
@@ -139,7 +145,7 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         let hann = 0.5 + 0.5 * (std::f64::consts::PI * x / half).cos();
         (sinc * hann * cutoff) as f32
     };
-    // Output positions repeat with a short period, so the filter taps can be precomputed.
+    // output positions repeat with a short period, which allows precomputed filter taps
     let gcd = {
         let (mut a, mut b) = (from, to);
         while b != 0 {
@@ -176,7 +182,7 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Remove rumble below `cutoff` Hz.
+/** Removes rumble below `cutoff` Hz. */
 pub fn high_pass(samples: &mut [f32], rate: u32, cutoff: f32) {
     let rc = 1.0 / (std::f32::consts::TAU * cutoff);
     let alpha = rc / (rc + 1.0 / rate as f32);

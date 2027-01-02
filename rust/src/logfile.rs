@@ -1,4 +1,4 @@
-//! A small log file that starts over once it reaches 1 MB, keeping one older copy.
+/*! Writes a small log file that starts over at a size limit and keeps one older copy. */
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

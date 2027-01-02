@@ -1,4 +1,4 @@
-//! Shazam response parsing, false-match rejection and request pacing.
+/*! Parses Shazam responses, rejects false matches and paces the requests. */
 
 use crate::models::TrackInfo;
 use regex::Regex;
@@ -53,21 +53,23 @@ pub fn parse_response(resp: &Value) -> Option<TrackInfo> {
     })
 }
 
-/// Heavily skewed matches are false hits on distorted voice-chat audio.
-/// Covers and karaoke versions get a tighter limit because they are the usual culprits.
-pub fn is_skewed_false_match(resp: &Value, title: &str) -> bool {
+/**
+ * Returns whether the match is a false hit on distorted voice-chat audio. Covers and karaoke
+ * versions get a tighter limit, because most false hits are among them.
+ */
+pub fn is_false_match(resp: &Value, title: &str) -> bool {
     let skew = |k: &str| resp["matches"][0][k].as_f64().unwrap_or(0.0).abs();
     let max_time_skew = if SUSPECT_VARIANT.is_match(title) { 0.004 } else { 0.04 };
     skew("timeskew") > max_time_skew || skew("frequencyskew") > 0.04
 }
 
-/// How far the match had to be stretched. Clean playback stays below 0.001.
+/** Returns how far the match had to be stretched. Clean playback stays below 0.001. */
 pub fn skew(resp: &Value) -> f64 {
     let get = |k: &str| resp["matches"][0][k].as_f64().unwrap_or(0.0).abs();
     get("timeskew").max(get("frequencyskew"))
 }
 
-/// Keeps requests inside Shazam's per-minute allowance. Times are monotonic seconds.
+/** Keeps requests inside Shazam's per-minute allowance. Times are monotonic seconds. */
 #[derive(Default)]
 pub struct Pacing {
     cooldown_until: f64,
@@ -83,7 +85,7 @@ impl Pacing {
     pub fn record_rate_limit(&mut self, now: f64) {
         self.cooldown_until = self.cooldown_until.max(now + 25.0);
     }
-    /// After a miss, wait the time Shazam asks for (at least 5.2 s) before trying again.
+    /** Records a miss. The next try waits at least as long as Shazam asks for. */
     pub fn record_miss(&mut self, now: f64, retry_ms: Option<f64>) {
         let ms = retry_ms.filter(|m| *m > 0.0).unwrap_or(5000.0);
         self.next_allowed = self.next_allowed.max(now + (ms / 1000.0 + 0.3).clamp(5.2, 12.0));
@@ -94,7 +96,7 @@ impl Pacing {
     pub fn retry_wait(&self, now: f64) -> f64 {
         (self.next_allowed - now).max(0.0)
     }
-    /// Skip the quick 4-second check after two calls in 35 s, to save the allowance.
+    /** Returns whether recent calls leave too little allowance for the quick check. */
     pub fn skip_early_check(&self, now: f64) -> bool {
         self.cooldown_remaining(now) > 0.0
             || self.recent.iter().filter(|t| **t >= now - 35.0).count() >= 2
@@ -124,8 +126,8 @@ mod tests {
     #[test]
     fn covers_get_a_tighter_skew_limit() {
         let r = json!({"matches": [{"timeskew": 0.01, "frequencyskew": 0.0}]});
-        assert!(is_skewed_false_match(&r, "7 Years (Acoustic)"));
-        assert!(!is_skewed_false_match(&r, "7 Years"));
+        assert!(is_false_match(&r, "7 Years (Acoustic)"));
+        assert!(!is_false_match(&r, "7 Years"));
     }
 
     #[test]

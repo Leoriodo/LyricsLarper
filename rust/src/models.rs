@@ -1,4 +1,4 @@
-//! Core data types and lyric synchronization math.
+/*! Defines the core data types and the timing of synced lyrics. */
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricLine {
@@ -36,7 +36,7 @@ pub struct TrackInfo {
     pub album: String,
     pub cover_art_url: String,
     pub share_url: String,
-    /// Song position, in seconds, at the moment the capture started.
+    /** The song position, in seconds, at the moment the capture started. */
     pub match_offset: f64,
     pub duration_sec: Option<f64>,
     pub provider: String,
@@ -50,6 +50,13 @@ impl TrackInfo {
     pub fn display_name(&self) -> String {
         display_name(&self.title, &self.artist)
     }
+    /**
+     * Returns the song's name in the cache, the nudges and the history. Returns None without a
+     * title.
+     */
+    pub fn key(&self) -> Option<String> {
+        crate::lyrics::song_key(&self.title, &self.artist)
+    }
 }
 
 pub fn display_name(title: &str, artist: &str) -> String {
@@ -61,18 +68,20 @@ pub fn display_name(title: &str, artist: &str) -> String {
     }
 }
 
-/// Live playback position. Times are seconds on one monotonic clock.
+/** Returns the live playback position. All times are seconds on one monotonic clock. */
 pub fn playback_time(match_offset: f64, started_at: f64, now: f64, nudge: f64) -> f64 {
     match_offset + (now - started_at) + nudge
 }
 
-/// Nudge that puts the playback position exactly at `target`.
+/** Returns the nudge that puts the playback position exactly at `target`. */
 pub fn nudge_for_target(target: f64, match_offset: f64, started_at: f64, now: f64) -> f64 {
     target - playback_time(match_offset, started_at, now, 0.0)
 }
 
-/// Index of the line being sung, or None before the first line.
-/// Lines sharing a timestamp resolve to the last of them.
+/**
+ * Returns the index of the line being sung, or None before the first line. Lines that share a
+ * timestamp resolve to the last of them.
+ */
 pub fn active_line_index(lines: &[LyricLine], now: f64) -> Option<usize> {
     lines.partition_point(|l| l.time_sec <= now).checked_sub(1)
 }

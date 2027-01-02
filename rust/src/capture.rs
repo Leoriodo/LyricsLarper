@@ -1,4 +1,4 @@
-//! Desktop audio capture through WASAPI loopback. No microphone and no virtual cable.
+/*! Records desktop audio through WASAPI loopback, without a microphone or a virtual cable. */
 
 use crate::{dsp, monotonic, processes};
 use std::mem::ManuallyDrop;
@@ -15,17 +15,17 @@ use windows::Win32::System::Variant::VT_BLOB;
 const PROCESS_RATE: u32 = 48_000;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-/// Keep at most this much audio.
+/** The most audio kept, in seconds. */
 const MAX_SECONDS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
     System,
-    /// An app by its executable name, including its child processes.
+    /** The executable name of one app. Its child processes are included. */
     Process(String),
 }
 
-/// Interleaved mono or stereo audio.
+/** Holds interleaved mono or stereo audio. */
 #[derive(Clone, Default)]
 pub struct Clip {
     pub samples: Vec<f32>,
@@ -51,12 +51,12 @@ pub struct Capture {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     pub started_at: f64,
-    /// Set when the chosen app could not be captured and system audio is used instead.
+    /** Tells the user why system audio is used instead of the chosen app. */
     pub fallback: Option<String>,
 }
 
 impl Capture {
-    /// Start recording. Returns once audio is flowing.
+    /** Starts recording and returns once audio is flowing. */
     pub fn start(source: &Source) -> Result<Self, String> {
         match source {
             Source::System => Self::open(None, None),
@@ -106,7 +106,7 @@ impl Capture {
         Ok(Self { shared, thread: Some(thread), started_at, fallback })
     }
 
-    /// Everything recorded so far.
+    /** Returns everything recorded so far. */
     pub fn snapshot(&self) -> Clip {
         self.shared.clip.lock().unwrap().clone()
     }
@@ -115,7 +115,7 @@ impl Capture {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
 
-    /// Why recording stopped early, such as a disconnected headset.
+    /** Returns why recording stopped early, such as a disconnected headset. */
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().clone()
     }
@@ -177,7 +177,7 @@ impl Stream {
                 let format = mix.read_unaligned();
                 let mut tag = format.wFormatTag;
                 if tag == FORMAT_EXTENSIBLE && format.cbSize >= 22 {
-                    // The real format is the first field of the sub-format id.
+                    // the sub-format id starts with the real format
                     let ext = mix as *const WAVEFORMATEXTENSIBLE;
                     tag = std::ptr::addr_of!((*ext).SubFormat).read_unaligned().data1 as u16;
                 }
@@ -232,7 +232,7 @@ impl Stream {
                 }
                 self.reader.ReleaseBuffer(frames)?;
             }
-            // Windows sends nothing while no app plays, so fill gaps to keep time correct.
+            // Windows sends nothing while no app plays, so gaps are filled to keep time correct
             let got = batch.len() / self.channels;
             let expected = ((monotonic() - start) * self.rate as f64) as usize;
             let behind = expected.saturating_sub(frames_done + got);
@@ -296,7 +296,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     }
 }
 
-/// Audio of one process and its children (Windows 10 2004 and later).
+/** Opens the audio of one process and its children. Needs Windows 10 2004 or later. */
 unsafe fn activate_process_loopback(pid: u32) -> WinResult<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -307,7 +307,7 @@ unsafe fn activate_process_loopback(pid: u32) -> WinResult<IAudioClient> {
             },
         },
     };
-    // Points at `params`, so it must never be cleared as if Windows had allocated it.
+    // the blob points at `params`, so Windows must never free it
     let variant = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
